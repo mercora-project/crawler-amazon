@@ -1,14 +1,30 @@
+from datetime import datetime, timezone
 import html as html_lib
 import json
 import re
 from typing import Any, Dict, List, Optional
 from scrapy import Selector
 
+from amazon.services.tools import (
+    canonicalize_url,
+    clean_title,
+    extract_model_and_mpn,
+    normalize_brand,
+    normalize_specs,
+    parse_price as _tools_parse_price,
+    validate_gtin,
+)
 from amazon.settings import IGNORED_BRANDS
 
 ASIN_RE = re.compile(r"/(?:dp|gp/product)/([A-Za-z0-9]{10})", re.IGNORECASE)
+VALID_ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
 BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e]")
 PRICE_RE = re.compile(r"(\d[\d,]*\.?\d*)")
+ASSET_ID_RE = re.compile(r"/images/I/([A-Za-z0-9+_-]+)\.")
+COLOR_IMAGES_RE = re.compile(r"['\"]colorImages['\"]\s*:\s*\{\s*['\"]initial['\"]\s*:\s*")
+
+SKIP_SPEC_KEYS = {"customer reviews", "best sellers rank"}
+ALLOWED_VARIANT_ROWS = ("color_name", "size_name", "scent_name", "configuration", "flavor_name")
 
 SELLING_PRICE_SELECTORS = (
     ".apex-pricetopay-accessibility-label::text",
@@ -34,6 +50,10 @@ def _clean_text(text: Optional[str]) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _node_text(node: Selector) -> str:
+    return _clean_text(" ".join(node.xpath(".//text()[not(ancestor::script) and not(ancestor::style)]").getall()))
+
+
 def extract_asin(url: str) -> Optional[str]:
     if not url:
         return None
@@ -50,12 +70,8 @@ def parse_price(raw: Optional[str]) -> Optional[float]:
     match = PRICE_RE.search(text)
     if not match:
         return None
-    numeric_str = match.group(1).replace(",", "")
-    try:
-        value = float(numeric_str)
-        return value if value > 0 else None
-    except ValueError:
-        return None
+    val = _tools_parse_price(match.group(1))
+    return val if (val is not None and val > 0) else None
 
 
 def _first_price(sel: Selector, selectors: tuple[str, ...]) -> Optional[float]:
@@ -68,31 +84,47 @@ def _first_price(sel: Selector, selectors: tuple[str, ...]) -> Optional[float]:
 
 
 def _extract_specs(sel: Selector) -> Dict[str, str]:
-    specs: Dict[str, str] = {}
+    raw_specs: Dict[str, str] = {}
+
+    def _add_spec(key: str, val: str) -> None:
+        k = key.rstrip(":").strip()
+        v = val.strip()
+        if not k or not v:
+            return
+        if k.lower() in SKIP_SPEC_KEYS:
+            return
+        raw_specs.setdefault(k, v)
 
     for row in sel.css(
+        "#productOverview_feature_div table tr, "
+        "table.prodDetTable tr, "
+        "#prodDetails table tr, "
         "#productDetails_techSpec_section_1 tr, "
+        "#productDetails_techSpec_section_2 tr, "
         "#productDetails_detailBullets_sections1 tr, "
-        "#productDetails_db_sections tr"
+        "#productDetails_db_sections tr, "
+        "#technicalSpecifications_section_1 tr"
     ):
-        key = _clean_text(" ".join(row.css("th::text").getall())).rstrip(":").strip()
-        val = _clean_text(" ".join(row.css("td ::text").getall()))
-        if key and val:
-            specs[key] = val
+        ths = row.css("th")
+        tds = row.css("td")
+        if ths and tds:
+            _add_spec(_node_text(ths[0]), _node_text(tds[0]))
+        elif len(tds) >= 2:
+            _add_spec(_node_text(tds[0]), _node_text(tds[1]))
 
-    for li in sel.css("#detailBullets_feature_div li"):
-        bold = _clean_text(" ".join(li.css("span.a-text-bold::text").getall())).rstrip(":").strip()
-        if bold:
-            spans = li.css("span.a-list-item > span:not(.a-text-bold) ::text").getall()
-            val = _clean_text(" ".join(spans))
+    for li in sel.css("#detailBullets_feature_div li, #detailBulletsWrapper_feature_div li"):
+        bold_nodes = li.css("span.a-text-bold")
+        if bold_nodes:
+            key = _node_text(bold_nodes[0]).rstrip(":").strip()
+            val_nodes = li.css("span.a-list-item > span:not(.a-text-bold)")
+            val = _clean_text(" ".join(_node_text(n) for n in val_nodes)) if val_nodes else ""
             if not val:
-                full = _clean_text(" ".join(li.css(" ::text").getall()))
+                full = _node_text(li)
                 if ":" in full:
                     val = full.split(":", 1)[1].strip()
-            if val:
-                specs[bold] = val
+            _add_spec(key, val)
 
-    return specs
+    return normalize_specs(raw_specs)
 
 
 def _extract_brand(sel: Selector, specs: Dict[str, str]) -> Optional[str]:
@@ -104,18 +136,19 @@ def _extract_brand(sel: Selector, specs: Dict[str, str]) -> Optional[str]:
         cleaned = re.sub(r"^(?:Visit\s+the\s+|Brand:\s*)", "", raw_brand, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s+Store$", "", cleaned, flags=re.IGNORECASE).strip()
         if cleaned and cleaned.lower() not in IGNORED_BRANDS:
-            return cleaned
+            return normalize_brand(cleaned)
 
     for key in ("Brand", "Brand Name", "Manufacturer"):
         val = specs.get(key)
         if val and val.lower() not in IGNORED_BRANDS:
-            return val
+            return normalize_brand(val)
 
     return None
 
 
 def _extract_availability(sel: Selector) -> tuple[Optional[str], bool]:
-    avail_text = _clean_text(" ".join(sel.css("#availability ::text").getall()))
+    avail_parts = sel.xpath('//*[@id="availability"]//text()[not(ancestor::script) and not(ancestor::style)]').getall()
+    avail_text = _clean_text(" ".join(avail_parts))
     has_buy_button = bool(sel.css("#add-to-cart-button, #buy-now-button"))
     has_oos_box = bool(sel.css("#outOfStock"))
 
@@ -134,51 +167,113 @@ def _extract_availability(sel: Selector) -> tuple[Optional[str], bool]:
     return (avail_text or None), is_buyable
 
 
+def _clean_seller(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    cleaned = _clean_text(raw)
+    cleaned = re.sub(r"^(?:Shipper\s*/\s*Seller|Ships from and sold by|Sold by)\s*:?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+and\s+Fulfilled\s+by\s+.*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.rstrip(".").strip()
+    return cleaned or None
+
+
 def _extract_seller_name(sel: Selector) -> Optional[str]:
-    candidates = [
-        _clean_text(sel.css("#sellerProfileTriggerId::text").get()),
-        _clean_text(" ".join(sel.css('#tabular-buybox div[tabular-attribute-name="Sold by"] .tabular-buybox-text ::text').getall())),
-        _clean_text(" ".join(sel.css("#merchantInfoFeature_feature_div ::text").getall())),
-        _clean_text(" ".join(sel.css("#merchant-info ::text").getall())),
-    ]
-    for raw in candidates:
-        if not raw:
-            continue
-        cleaned = re.sub(r"^(?:Ships from and sold by|Sold by)\s+", "", raw, flags=re.IGNORECASE)
-        cleaned = re.sub(r"\s+and\s+Fulfilled\s+by\s+.*$", "", cleaned, flags=re.IGNORECASE)
-        cleaned = cleaned.rstrip(".").strip()
-        if cleaned:
-            return cleaned
-    return None
+    leaf_selectors = (
+        "#sellerProfileTriggerId::text",
+        "#merchantInfoFeature_feature_div .offer-display-feature-text-message::text",
+        'div[offer-display-feature-name="desktop-merchant-info"] .offer-display-feature-text-message::text',
+        '#tabular-buybox .tabular-buybox-text[tabular-attribute-name="Sold by"] .a-size-small::text',
+        '#tabular-buybox div[tabular-attribute-name="Sold by"] .tabular-buybox-text span::text',
+    )
+    for css in leaf_selectors:
+        seller = _clean_seller(sel.css(css).get())
+        if seller:
+            return seller
+
+    merchant_parts = sel.xpath('//*[@id="merchant-info"]//text()[not(ancestor::script) and not(ancestor::style)]').getall()
+    return _clean_seller(" ".join(merchant_parts))
 
 
-def _extract_images(sel: Selector) -> List[str]:
+def _extract_color_images_initial(html: str) -> List[Dict[str, Any]]:
+    if not html:
+        return []
+    match = COLOR_IMAGES_RE.search(html)
+    if not match:
+        return []
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(html, match.end())
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def _image_asset_key(url: str) -> str:
+    m = ASSET_ID_RE.search(url)
+    return m.group(1) if m else url
+
+
+def _extract_images(sel: Selector, html: str = "") -> List[str]:
     urls: List[str] = []
-    seen = set()
+    seen_assets = set()
 
     def _add(u: Optional[str]) -> None:
-        if u and u.startswith("http") and u not in seen:
-            seen.add(u)
+        if not u or not u.startswith("http"):
+            return
+        key = _image_asset_key(u)
+        if key not in seen_assets:
+            seen_assets.add(key)
             urls.append(u)
+
+    for item in _extract_color_images_initial(html):
+        if isinstance(item, dict):
+            _add(item.get("hiRes") or item.get("large"))
 
     _add(sel.css("#landingImage::attr(data-old-hires)").get())
 
-    dynamic_raw = sel.css("#landingImage::attr(data-a-dynamic-image)").get()
-    if dynamic_raw:
-        try:
-            dynamic_map = json.loads(dynamic_raw)
-            if isinstance(dynamic_map, dict):
-                for img_url in dynamic_map.keys():
-                    _add(img_url)
-        except Exception:
-            pass
+    if not urls:
+        dynamic_raw = sel.css("#landingImage::attr(data-a-dynamic-image)").get()
+        if dynamic_raw:
+            try:
+                dynamic_map = json.loads(dynamic_raw)
+                if isinstance(dynamic_map, dict) and dynamic_map:
+                    largest_url = max(
+                        dynamic_map.items(),
+                        key=lambda kv: (kv[1][0] * kv[1][1]) if isinstance(kv[1], (list, tuple)) and len(kv[1]) >= 2 else 0,
+                    )[0]
+                    _add(largest_url)
+            except Exception:
+                pass
 
-    _add(sel.css("#landingImage::attr(src)").get())
+    if not urls:
+        _add(sel.css("#landingImage::attr(src)").get())
+
     return urls
 
 
-def _extract_variant_dimensions(sel: Selector) -> Dict[str, str]:
+def _extract_regional_spec(title: str, specs_dict: Dict[str, str]) -> Optional[str]:
+    candidates: List[str] = []
+    for key in ("Version", "Model Version", "Warranty", "Region", "Edition"):
+        val = specs_dict.get(key)
+        if val:
+            candidates.append(str(val))
+    if title:
+        candidates.append(title)
+
+    lower = " | ".join(candidates).lower()
+    if "tdra" in lower or "uae version" in lower or "uae spec" in lower:
+        return "UAE_TDRA"
+    if "middle east" in lower or "mea version" in lower or "gcc version" in lower:
+        return "MIDDLE_EAST"
+    if "international version" in lower or "global version" in lower:
+        return "INTERNATIONAL"
+    if "ksa version" in lower or "saudi version" in lower:
+        return "KSA"
+    return None
+
+
+def _extract_variant_dimensions(sel: Selector, title: str, specs_dict: Dict[str, str]) -> Dict[str, str]:
     dims: Dict[str, str] = {}
+
     for block in sel.css('#twister div[id^="variation_"], #twister_feature_div div[id^="variation_"]'):
         label = _clean_text(" ".join(block.css(".a-form-label::text").getall())).rstrip(":").strip()
         if not label:
@@ -187,37 +282,172 @@ def _extract_variant_dimensions(sel: Selector) -> Dict[str, str]:
         value = _clean_text(" ".join(block.css(".selection::text").getall()))
         if label and value:
             dims[label] = value
+
+    for row in sel.css('#twister-plus-inline-twister div[id^="inline-twister-row-"], div[id^="inline-twister-row-"]'):
+        label = _clean_text(
+            row.css('.dimension-heading::text, span[id^="inline-twister-dim-title-"]::text').get()
+        ).rstrip(":").strip()
+        if not label:
+            row_id = row.attrib.get("id", "")
+            label = row_id.replace("inline-twister-row-", "").replace("_name", "").replace("_", " ").strip().title()
+        value = _clean_text(
+            row.css('.inline-twister-expanded-dimension-text::text, span[id^="inline-twister-expanded-dimension-text-"]::text').get()
+        )
+        if label and value and label not in dims:
+            dims[label] = value
+
+    regional_spec = _extract_regional_spec(title, specs_dict)
+    if regional_spec:
+        dims["regional_spec"] = regional_spec
+
     return dims
 
 
-def extract_sibling_variant_asins(html: str, current_asin: str) -> List[str]:
+def _extract_parent_asin(sel: Selector, html: str, fallback_asin: str) -> str:
+    m = re.search(r'["\']parentAsin["\']\s*:\s*["\']([A-Z0-9]{10})["\']', html, re.IGNORECASE)
+    if m:
+        return m.group(1).upper()
+    inp = sel.css('input[name="parentAsin"]::attr(value)').get()
+    if inp and VALID_ASIN_RE.match(inp.strip().upper()):
+        return inp.strip().upper()
+    return fallback_asin.upper()
+
+
+def _extract_json_object_after(html: str, pattern: str) -> Dict[str, Any]:
+    if not html:
+        return {}
+    match = re.search(pattern, html)
+    if not match:
+        return {}
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(html, match.end() - 1)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _is_style_node(node: Selector) -> bool:
+    for attr_xpath in ("ancestor-or-self::*[@id]/@id", "ancestor-or-self::ul/@data-a-button-group"):
+        for val in node.xpath(attr_xpath).getall():
+            if "style_name" in val:
+                return True
+    return False
+
+
+def extract_sibling_variant_asins(html: str, current_asin: str, include_styles: bool = False) -> List[str]:
     if not html:
         return []
     sel = Selector(text=html)
-    current = (current_asin or "").upper()
+    current = (current_asin or "").strip().upper()
     asins: List[str] = []
     seen = set()
 
-    for li in sel.css("ul[data-a-button-group] li[data-asin]"):
-        asin = (li.attrib.get("data-asin") or "").strip().upper()
-        if not asin or asin == current or asin in seen:
-            continue
+    def _add_candidate(raw: Optional[str]) -> None:
+        cand = (raw or "").strip().upper()
+        if not cand or cand == current or cand in seen:
+            return
+        if VALID_ASIN_RE.match(cand):
+            seen.add(cand)
+            asins.append(cand)
 
-        classes = li.attrib.get("class", "")
-        initially_unavail = (li.attrib.get("data-initiallyunavailable") or "").lower() == "true"
+    if include_styles:
+        twister_containers = sel.css(
+            "ul[data-a-button-group], #twister, #twister_feature_div, "
+            '#twister-plus-inline-twister, div[id^="inline-twister-row-"]'
+        )
+    else:
+        allowed_selectors = []
+        for dim in ALLOWED_VARIANT_ROWS:
+            allowed_selectors.append(f"#variation_{dim}")
+            allowed_selectors.append(f"#inline-twister-row-{dim}")
+            allowed_selectors.append(f'ul[data-a-button-group*="{dim}"]')
+        twister_containers = sel.css(", ".join(allowed_selectors))
+
+    swatch_nodes = twister_containers.css("li[data-asin], div[data-asin], [data-csa-c-item-id]")
+    has_dom_swatches = len(swatch_nodes) > 0
+
+    for node in swatch_nodes:
+        if not include_styles and _is_style_node(node):
+            continue
+        classes = node.attrib.get("class", "")
+        initially_unavail = (node.attrib.get("data-initiallyunavailable") or "").lower() == "true"
         disabled_classes = (
             "a-button-unavailable" in classes
             or "default-slot-unavailable" in classes
             or "a-button-disabled" in classes
-            or bool(li.css(".a-button-unavailable, .a-button-disabled"))
+            or bool(node.css(".a-button-unavailable, .a-button-disabled"))
         )
         if initially_unavail or disabled_classes:
             continue
 
-        seen.add(asin)
-        asins.append(asin)
+        _add_candidate(node.attrib.get("data-asin"))
+        _add_candidate(node.attrib.get("data-csa-c-item-id"))
+
+    if not has_dom_swatches:
+        dim_data = _extract_json_object_after(html, r'["\']dimensionValuesDisplayData["\']\s*:\s*\{')
+        if dim_data:
+            dims_list = _extract_json_object_after(html, r'["\']dimensions["\']\s*:\s*\{')
+            style_idx: Optional[int] = None
+            if not include_styles and isinstance(dims_list, dict):
+                # Fallback check if dimensions array/list wasn't a dict; handled below
+                pass
+            m_dims = re.search(r'["\']dimensions["\']\s*:\s*(\[[^\]]*\])', html)
+            if not include_styles and m_dims:
+                try:
+                    dim_names = json.loads(m_dims.group(1))
+                    if isinstance(dim_names, list) and "style_name" in dim_names:
+                        style_idx = dim_names.index("style_name")
+                except Exception:
+                    style_idx = None
+
+            current_style = None
+            if style_idx is not None and current in dim_data and isinstance(dim_data[current], list):
+                if style_idx < len(dim_data[current]):
+                    current_style = dim_data[current][style_idx]
+
+            for key, vals in dim_data.items():
+                if style_idx is not None and current_style is not None and isinstance(vals, list):
+                    if style_idx >= len(vals) or vals[style_idx] != current_style:
+                        continue
+                _add_candidate(str(key))
 
     return asins
+
+
+def _extract_rating(sel: Selector) -> tuple[Optional[float], Optional[int]]:
+    rating: Optional[float] = None
+    raw_rating = _clean_text(
+        sel.css('#acrPopover::attr(title), span[data-hook="rating-out-of-text"]::text').get()
+    )
+    if raw_rating:
+        m = re.search(r"(\d+(?:\.\d+)?)", raw_rating)
+        if m:
+            try:
+                rating = float(m.group(1))
+            except ValueError:
+                pass
+
+    rating_count: Optional[int] = None
+    raw_count = _clean_text(sel.css("#acrCustomerReviewText::text").get())
+    if raw_count:
+        m = re.search(r"(\d[\d,]*)", raw_count)
+        if m:
+            try:
+                rating_count = int(m.group(1).replace(",", ""))
+            except ValueError:
+                pass
+
+    return rating, rating_count
+
+
+def _extract_feature_bullets(sel: Selector) -> List[str]:
+    bullets: List[str] = []
+    for li in sel.css("#feature-bullets ul li:not(.aok-hidden) span.a-list-item"):
+        text = _node_text(li)
+        if not text or text.lower().startswith("make sure this fits"):
+            continue
+        bullets.append(text)
+    return bullets
 
 
 def parse_pdp_page(
@@ -232,73 +462,91 @@ def parse_pdp_page(
     currency = country.get("currency", "AED")
     store_id = country.get("store_id")
 
-    title = _clean_text(sel.css("#productTitle::text").get())
-    specs = _extract_specs(sel)
-    brand = _extract_brand(sel, specs)
+    title = clean_title(_clean_text(sel.css("#productTitle::text").get()))
+    specs_dict = _extract_specs(sel)
+    brand = _extract_brand(sel, specs_dict)
     availability, is_buyable = _extract_availability(sel)
 
     selling_price = _first_price(sel, SELLING_PRICE_SELECTORS)
     basis_price = _first_price(sel, BASIS_PRICE_SELECTORS)
 
     if not is_buyable and selling_price is None:
-        price = None
-        sale_price = None
+        current_price = None
+        original_price = None
     elif selling_price is not None:
-        if basis_price is not None and basis_price > selling_price:
-            price = basis_price
-            sale_price = selling_price
-        else:
-            price = selling_price
-            sale_price = selling_price
+        current_price = selling_price
+        original_price = basis_price if (basis_price is not None and basis_price > selling_price) else selling_price
     else:
-        price = None
-        sale_price = None
+        current_price = None
+        original_price = None
 
     seller_name = _extract_seller_name(sel)
-    images = _extract_images(sel)
-    variant_dimensions = _extract_variant_dimensions(sel)
+    express_delivery = bool(
+        sel.css("#prime_feature_div, #priceBadging_feature_div .a-icon-prime, #mir-layout-DELIVERY_BLOCK .a-icon-prime")
+    )
+    rating, rating_count = _extract_rating(sel)
+    images = _extract_images(sel, html or "")
+    feature_bullets = _extract_feature_bullets(sel)
+    variant_dimensions = _extract_variant_dimensions(sel, title, specs_dict)
+    parent_asin = _extract_parent_asin(sel, html or "", asin)
 
-    model_number = None
+    model_number = extract_model_and_mpn(title, specs_dict)
     mpn = None
-    ean = None
-    for k, v in specs.items():
+    gtin = None
+    for k, v in specs_dict.items():
         kl = k.lower()
-        if not model_number and kl in ("item model number", "model number", "model name"):
-            model_number = v
         if not mpn and kl in ("manufacturer reference", "part number", "mpn"):
             mpn = v
-        if not ean and kl in ("ean", "gtin", "upc", "barcode"):
-            ean = v
+        if not gtin and kl in ("ean", "gtin", "upc", "barcode"):
+            cleaned_gtin = re.sub(r"[^\d]", "", str(v))
+            if validate_gtin(cleaned_gtin):
+                gtin = cleaned_gtin
     if not mpn and model_number:
         mpn = model_number
 
+    crumbs = [_clean_text(c) for c in sel.css("#wayfinding-breadcrumbs_feature_div ul li a::text").getall()]
+    breadcrumbs = [c for c in crumbs if c]
+    category_path = " > ".join(breadcrumbs)
     cat_id = (category or {}).get("id", "")
-    cat_name = (category or {}).get("name", "")
-    if not cat_name:
-        crumbs = [_clean_text(c) for c in sel.css("#wayfinding-breadcrumbs_feature_div ul li a::text").getall()]
-        crumbs = [c for c in crumbs if c]
-        if crumbs:
-            cat_name = " > ".join(crumbs)
+    cat_name = (category or {}).get("name", "") or category_path
+
+    raw_attributes_envelope = {
+        "category_path": category_path,
+        "breadcrumbs": breadcrumbs,
+        "model_number": model_number,
+        "mpn": mpn,
+        "gtin": gtin,
+        "model_name": specs_dict.get("Model Name"),
+        "condition": specs_dict.get("Item Condition") or "New",
+        "variant_dimensions": variant_dimensions,
+        "images": images,
+        "feature_bullets": feature_bullets,
+        "family_id": parent_asin,
+        "specs": specs_dict,
+    }
 
     return {
         "sku": asin.upper(),
-        "url": f"https://{domain}/dp/{asin.upper()}",
+        "url": canonicalize_url(f"https://{domain}/dp/{asin.upper()}"),
         "title": title,
         "brand": brand,
-        "price": price,
-        "sale_price": sale_price,
+        "model_number": model_number,
+        "current_price": current_price,
+        "original_price": original_price,
         "currency": currency,
-        "is_buyable": is_buyable,
-        "availability": availability,
+        "country_code": c_code,
+        "in_stock": is_buyable,
         "seller_name": seller_name,
+        "express_delivery": express_delivery,
+        "rating": rating,
+        "rating_count": rating_count,
+        "images": images,
+        "specifications": specs_dict,
+        "store_id": store_id,
         "category_id": cat_id,
         "category_name": cat_name,
-        "country_code": c_code,
-        "store_id": store_id,
-        "mpn": mpn,
-        "model_number": model_number,
-        "ean": ean,
-        "images": images,
-        "specs": specs,
-        "variant_dimensions": variant_dimensions,
+        "raw_attributes_json": json.dumps(raw_attributes_envelope, ensure_ascii=False),
+        "scraped_at_utc": datetime.now(timezone.utc).isoformat(),
+        "availability": availability,
+        "parent_asin": parent_asin,
     }

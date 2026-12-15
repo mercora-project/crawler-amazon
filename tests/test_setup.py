@@ -1,8 +1,9 @@
 from scrapy.utils.project import get_project_settings
 
-from amazon.items import DiscoveredUrlItem, ProductItem
+from amazon.items import DiscoveredUrlItem, ProductDetailItem
 from amazon.middlewares import is_amazon_captcha_response
-from amazon.pipelines import _build_backend_record
+from amazon.services.contracts import ProductDetail, ScrapedListingRecord
+from amazon.services.redis_service import RedisService
 
 
 def test_settings_load_cleanly(monkeypatch):
@@ -21,34 +22,56 @@ def test_settings_load_cleanly(monkeypatch):
     assert settings.getdict("CATEGORIES") == {}
 
 
-def test_items_instantiate_and_backend_record_contract():
+def test_items_and_scraped_listing_record_contract():
     discovered = DiscoveredUrlItem(
         sku="B0DGHMNQ5Z",
-        url="https://www.amazon.ae/dp/B0DGHMNQ5Z",
+        url="https://www.amazon.ae/dp/B0DGHMNQ5Z/",
         title="Apple iPhone 16 Pro Max",
         brand="Apple",
         price=5099.0,
         sale_price=4699.0,
         category_id="electronics",
         category_name="Electronics",
+        country_code="ae",
+        currency="AED",
         store_id="11111111-1111-1111-1111-111111111111",
     )
     assert discovered.sku == "B0DGHMNQ5Z"
     assert discovered.currency == "AED"
 
-    product = ProductItem(
+    item = ProductDetailItem(
         sku="B0DGHMNQ5Z",
-        url="https://www.amazon.ae/dp/B0DGHMNQ5Z",
+        url="https://www.amazon.ae/dp/B0DGHMNQ5Z/",
         title="Apple iPhone 16 Pro Max",
         brand="Apple",
-        price=5099.0,
-        sale_price=4699.0,
+        current_price=4699.0,
+        original_price=5099.0,
+        currency="AED",
+        country_code="ae",
+        in_stock=True,
         seller_name="Amazon.ae",
+        express_delivery=True,
+        specifications={"Storage": "256 GB"},
         store_id="11111111-1111-1111-1111-111111111111",
-        ean="0195949821234",
-        specs={"Storage": "256 GB"},
     )
-    record = _build_backend_record(product.__dict__)
+    assert item.sku == "B0DGHMNQ5Z"
+
+    detail = ProductDetail(
+        sku=item.sku,
+        url=item.url,
+        title=item.title,
+        brand=item.brand,
+        current_price=item.current_price,
+        original_price=item.original_price,
+        currency=item.currency,
+        country_code=item.country_code,
+        in_stock=item.in_stock,
+        seller_name=item.seller_name,
+        express_delivery=item.express_delivery,
+        specifications=item.specifications,
+        store_id=item.store_id,
+    )
+    record = ScrapedListingRecord.from_product_detail(detail).to_backend_dict()
     assert list(record.keys()) == [
         "StoreId",
         "StoreSku",
@@ -64,12 +87,19 @@ def test_items_instantiate_and_backend_record_contract():
         "CrawledAt",
         "Currency",
     ]
+    assert record["StoreId"] == "11111111-1111-1111-1111-111111111111"
     assert record["CurrentPrice"] == 4699.0
     assert record["OriginalPrice"] == 5099.0
+    assert record["IsPrimeOrExpress"] is True
     assert record["Currency"] == "AED"
 
 
-def test_amazon_captcha_detection():
+def test_redis_service_keys_and_amazon_captcha_detection():
+    svc = RedisService(host="127.0.0.1", port=6399, key_prefix="mercora")
+    assert svc.get_discovery_queue_key("amazon", "ae") == "mercora:amazon:ae:urls_to_crawl"
+    assert svc.get_discovered_set_key("amazon", "ae") == "mercora:amazon:ae:discovered_skus"
+    assert svc.get_crawled_set_key("amazon", "ae") == "mercora:amazon:ae:crawled_skus"
+
     assert is_amazon_captcha_response("https://www.amazon.ae/errors/validateCaptcha", b"") is True
     assert is_amazon_captcha_response(
         "https://www.amazon.ae/dp/B0DGHMNQ5Z",

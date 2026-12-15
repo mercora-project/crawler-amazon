@@ -2,13 +2,13 @@ import json
 import logging
 import time
 from typing import Any, Dict, List, Optional
-import redis
 import scrapy
 from scrapy import signals
 from scrapy.exceptions import DontCloseSpider
 
-from amazon.items import ProductItem, iso_utc_now
+from amazon.items import ProductDetailItem
 from amazon.parsers import extract_asin, extract_sibling_variant_asins, parse_pdp_page
+from amazon.services.redis_service import RedisService
 
 logger = logging.getLogger("AmazonProductSpider")
 
@@ -28,23 +28,50 @@ class ProductSpider(scrapy.Spider):
     def __init__(
         self,
         countries: Optional[str] = None,
+        sku: Optional[str] = None,
+        skus: Optional[str] = None,
         asins: Optional[str] = None,
+        url: Optional[str] = None,
         urls: Optional[str] = None,
+        limit: Optional[str] = None,
         max_items: Optional[str] = None,
         discover_variants: Optional[str] = None,
+        include_styles: Optional[str] = None,
         save_to_redis: Optional[str] = None,
+        push_to_backend_queue: Optional[str] = None,
         *args,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._countries_arg = countries
-        self.asins_list = [a.strip().upper() for a in asins.split(",") if a.strip()] if asins else []
-        self.urls_list = [u.strip() for u in urls.split(",") if u.strip()] if urls else []
-        self.max_items = int(max_items) if max_items is not None else None
-        self._discover_variants_arg = _parse_bool(discover_variants)
-        self.save_to_redis = _parse_bool(save_to_redis)
 
-        self.discover_variants = True
+        raw_asins: List[str] = []
+        for raw_group in (sku, skus, asins):
+            if raw_group:
+                for token in str(raw_group).split(","):
+                    cleaned = token.strip().upper()
+                    if cleaned and cleaned not in raw_asins:
+                        raw_asins.append(cleaned)
+        self.asins_list = raw_asins
+
+        raw_urls: List[str] = []
+        for raw_group in (url, urls):
+            if raw_group:
+                for token in str(raw_group).split(","):
+                    cleaned = token.strip()
+                    if cleaned and cleaned not in raw_urls:
+                        raw_urls.append(cleaned)
+        self.urls_list = raw_urls
+
+        effective_limit = limit if limit is not None else max_items
+        self.max_items = int(effective_limit) if effective_limit is not None else None
+        self._discover_variants_arg = _parse_bool(discover_variants)
+        self.include_styles = bool(_parse_bool(include_styles))
+        self.save_to_redis = _parse_bool(save_to_redis)
+        self.push_to_backend_queue = _parse_bool(push_to_backend_queue)
+
+        self.direct_mode = bool(self.asins_list or self.urls_list)
+        self.discover_variants = False if self.direct_mode else True
         self.idle_timeout = 30.0
         self.redis_host = "localhost"
         self.redis_port = 6379
@@ -61,10 +88,10 @@ class ProductSpider(scrapy.Spider):
             "store_id": "11111111-1111-1111-1111-111111111111",
         }
 
-        self.redis_client: Optional[redis.Redis] = None
-        self.direct_mode = bool(self.asins_list or self.urls_list)
+        self.redis_service: Optional[RedisService] = None
         self.streaming_redis = False
         self.scheduled_count = 0
+        self.seen_asins: set[str] = set()
         self.idle_since: Optional[float] = None
 
     @classmethod
@@ -75,11 +102,13 @@ class ProductSpider(scrapy.Spider):
         return spider
 
     def _init_from_settings(self, settings) -> None:
-        self.discover_variants = (
-            self._discover_variants_arg
-            if self._discover_variants_arg is not None
-            else settings.getbool("DISCOVER_VARIANT_ASINS", True)
-        )
+        if self._discover_variants_arg is not None:
+            self.discover_variants = self._discover_variants_arg
+        elif self.direct_mode:
+            self.discover_variants = False
+        else:
+            self.discover_variants = settings.getbool("DISCOVER_VARIANT_ASINS", True)
+
         self.idle_timeout = settings.getfloat("QUEUE_IDLE_TIMEOUT", 30.0)
         self.redis_host = settings.get("REDIS_HOST", "localhost")
         self.redis_port = settings.getint("REDIS_PORT", 6379)
@@ -104,26 +133,20 @@ class ProductSpider(scrapy.Spider):
         if self.target_countries:
             self.default_country = next(iter(self.target_countries.values()))
 
-    def _get_redis_client(self) -> Optional[redis.Redis]:
-        if self.redis_client is not None:
-            return self.redis_client
-        try:
-            client = redis.Redis(
+    def _get_redis_service(self) -> Optional[RedisService]:
+        if self.redis_service is None:
+            key_root = self.redis_key_prefix.split(":")[0] if ":" in self.redis_key_prefix else self.redis_key_prefix
+            svc = RedisService(
                 host=self.redis_host,
                 port=self.redis_port,
                 db=self.redis_db,
-                decode_responses=True,
-                socket_connect_timeout=2.0,
-                socket_timeout=5.0,
+                key_prefix=key_root,
             )
-            client.ping()
-            self.redis_client = client
-            return client
-        except Exception as exc:
-            self.logger.warning("Redis unavailable (%s)", exc)
-            return None
+            if svc.is_connected():
+                self.redis_service = svc
+        return self.redis_service
 
-    def _make_pdp_request(self, target: Dict[str, Any]) -> Optional[scrapy.Request]:
+    def _make_pdp_request(self, target: Dict[str, Any], referer: Optional[str] = None) -> Optional[scrapy.Request]:
         asin = (target.get("sku") or extract_asin(target.get("url") or "") or "").upper()
         if not asin:
             return None
@@ -139,34 +162,42 @@ class ProductSpider(scrapy.Spider):
                 "name": target.get("category_name", ""),
             }
 
+        meta: Dict[str, Any] = {
+            "asin": asin,
+            "country": country,
+            "category": category,
+        }
+        if referer:
+            meta["referer"] = referer
+
         return scrapy.Request(
             url=url,
             callback=self.parse_pdp,
             errback=self.handle_request_error,
             dont_filter=True,
-            meta={
-                "asin": asin,
-                "country": country,
-                "category": category,
-            },
+            meta=meta,
         )
 
     def _load_direct_targets(self) -> List[Dict[str, Any]]:
         targets: List[Dict[str, Any]] = []
         c_code = self.default_country.get("code", "ae")
         for asin in self.asins_list:
-            targets.append({"sku": asin, "country_code": c_code})
+            if asin not in self.seen_asins:
+                self.seen_asins.add(asin)
+                targets.append({"sku": asin, "country_code": c_code})
         for url in self.urls_list:
             asin = extract_asin(url)
             if asin:
-                targets.append({"sku": asin, "url": url, "country_code": c_code})
+                if asin not in self.seen_asins:
+                    self.seen_asins.add(asin)
+                    targets.append({"sku": asin, "url": url, "country_code": c_code})
             else:
                 self.logger.warning("Could not extract ASIN from URL: %s", url)
         return targets
 
     def _pop_redis_batch(self) -> List[Dict[str, Any]]:
-        client = self._get_redis_client()
-        if not client:
+        svc = self._get_redis_service()
+        if not svc:
             return []
 
         remaining = (self.max_items - self.scheduled_count) if self.max_items is not None else REDIS_BATCH_SIZE
@@ -176,20 +207,14 @@ class ProductSpider(scrapy.Spider):
         batch_limit = min(REDIS_BATCH_SIZE, remaining)
         targets: List[Dict[str, Any]] = []
         for c_code in self.target_countries:
-            queue_key = f"{self.redis_key_prefix}:amazon:{c_code}:urls_to_crawl"
-            while len(targets) < batch_limit:
-                raw = client.lpop(queue_key)
-                if not raw:
-                    break
-                if raw.startswith("{"):
-                    try:
-                        targets.append(json.loads(raw))
-                        continue
-                    except Exception:
-                        pass
-                asin = extract_asin(raw) or (raw.strip().upper() if len(raw.strip()) == 10 else None)
-                if asin:
-                    targets.append({"sku": asin, "url": raw if raw.startswith("http") else None, "country_code": c_code})
+            if len(targets) >= batch_limit:
+                break
+            popped = svc.pop_crawl_targets("amazon", c_code, batch_size=batch_limit - len(targets))
+            for item in popped:
+                sku = (item.get("sku") or "").strip().upper()
+                if sku:
+                    self.seen_asins.add(sku)
+                targets.append(item)
         return targets
 
     async def start(self):
@@ -205,8 +230,8 @@ class ProductSpider(scrapy.Spider):
                     yield req
             return
 
-        client = self._get_redis_client()
-        if not client:
+        svc = self._get_redis_service()
+        if not svc:
             self.logger.warning("No direct ASINs/URLs provided and Redis is unavailable. Exiting.")
             return
 
@@ -242,71 +267,104 @@ class ProductSpider(scrapy.Spider):
 
         self.logger.info("Idle timeout (%.1fs) reached. Closing ProductSpider.", self.idle_timeout)
 
-    def _enqueue_sibling_variants(self, html: str, asin: str, country: Dict[str, Any], category: Optional[Dict[str, Any]]) -> None:
-        if not self.discover_variants or self.direct_mode or not self.effective_save_to_redis:
+    def _enqueue_sibling_variants_redis(
+        self,
+        siblings: List[str],
+        country: Dict[str, Any],
+        category: Optional[Dict[str, Any]],
+    ) -> None:
+        if not siblings or not self.effective_save_to_redis:
             return
 
-        client = self._get_redis_client()
-        if not client:
+        svc = self._get_redis_service()
+        if not svc:
             return
 
         c_code = country.get("code", "ae").lower()
         domain = country.get("domain", "www.amazon.ae")
-        discovered_key = f"{self.redis_key_prefix}:amazon:{c_code}:discovered_skus"
-        queue_key = f"{self.redis_key_prefix}:amazon:{c_code}:urls_to_crawl"
 
-        for sibling_asin in extract_sibling_variant_asins(html, asin):
-            if client.sadd(discovered_key, sibling_asin):
-                payload = {
+        for sibling_asin in siblings:
+            if sibling_asin in self.seen_asins:
+                continue
+            self.seen_asins.add(sibling_asin)
+            svc.push_discovered_item(
+                "amazon",
+                c_code,
+                {
                     "sku": sibling_asin,
                     "url": f"https://{domain}/dp/{sibling_asin}",
                     "country_code": c_code,
                     "category_id": (category or {}).get("id", ""),
                     "category_name": (category or {}).get("name", ""),
-                }
-                client.rpush(queue_key, json.dumps(payload, ensure_ascii=False))
+                },
+            )
 
     def parse_pdp(self, response):
         asin = response.meta["asin"]
         country = response.meta["country"]
         category = response.meta.get("category")
+        self.seen_asins.add(asin)
 
         parsed = parse_pdp_page(response.text, asin=asin, country=country, category=category)
 
-        if not parsed["title"] or (parsed["is_buyable"] and parsed["price"] is None):
+        if not parsed["title"] or (parsed["in_stock"] and parsed["current_price"] is None):
             self.logger.warning(
-                "Incomplete PDP for %s (%s): title=%r, price=%r (possible geo/delivery-location or layout mismatch)",
+                "Incomplete PDP for %s (%s): title=%r, current_price=%r",
                 asin,
                 response.url,
                 parsed["title"],
-                parsed["price"],
+                parsed["current_price"],
             )
 
-        self._enqueue_sibling_variants(response.text, asin, country, category)
-
-        yield ProductItem(
+        yield ProductDetailItem(
             sku=parsed["sku"],
             url=parsed["url"],
             title=parsed["title"],
             brand=parsed["brand"],
-            price=parsed["price"],
-            sale_price=parsed["sale_price"],
+            model_number=parsed["model_number"],
+            current_price=parsed["current_price"],
+            original_price=parsed["original_price"],
             currency=parsed["currency"],
-            is_buyable=parsed["is_buyable"],
-            availability=parsed["availability"],
+            country_code=parsed["country_code"],
+            in_stock=parsed["in_stock"],
             seller_name=parsed["seller_name"],
+            express_delivery=parsed["express_delivery"],
+            rating=parsed["rating"],
+            rating_count=parsed["rating_count"],
+            images=parsed["images"],
+            specifications=parsed["specifications"],
+            store_id=parsed["store_id"],
             category_id=parsed["category_id"],
             category_name=parsed["category_name"],
-            country_code=parsed["country_code"],
-            store_id=parsed["store_id"],
-            mpn=parsed["mpn"],
-            model_number=parsed["model_number"],
-            ean=parsed["ean"],
-            images=parsed["images"],
-            specs=parsed["specs"],
-            variant_dimensions=parsed["variant_dimensions"],
-            scraped_at_utc=iso_utc_now(),
+            raw_attributes_json=parsed["raw_attributes_json"],
+            scraped_at_utc=parsed["scraped_at_utc"],
         )
+
+        if self.discover_variants:
+            siblings = extract_sibling_variant_asins(response.text, asin, include_styles=self.include_styles)
+            if siblings:
+                self.logger.info("Discovered %d sibling variant ASIN(s) for %s: %s", len(siblings), asin, siblings)
+            else:
+                self.logger.debug("Discovered 0 sibling variant ASINs for %s", asin)
+
+            if self.direct_mode:
+                c_code = country.get("code", "ae").lower()
+                for sibling_asin in siblings:
+                    if sibling_asin in self.seen_asins:
+                        continue
+                    if self.max_items is not None and self.scheduled_count >= self.max_items:
+                        break
+                    self.seen_asins.add(sibling_asin)
+                    target: Dict[str, Any] = {"sku": sibling_asin, "country_code": c_code}
+                    if category:
+                        target["category_id"] = category.get("id", "")
+                        target["category_name"] = category.get("name", "")
+                    req = self._make_pdp_request(target, referer=response.url)
+                    if req:
+                        self.scheduled_count += 1
+                        yield req
+            else:
+                self._enqueue_sibling_variants_redis(siblings, country, category)
 
     def handle_request_error(self, failure):
         asin = failure.request.meta.get("asin", "UNKNOWN")
