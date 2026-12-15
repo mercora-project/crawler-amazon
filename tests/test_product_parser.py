@@ -168,7 +168,7 @@ def test_color_images_extracts_all_gallery_angles_and_dedups():
     """
     parsed = parse_pdp_page(html, asin="B0IMG00001", country=AE_COUNTRY)
     assert parsed["images"] == [
-        "https://m.media-amazon.com/images/I/71FirstImgL._AC_SL1500_.jpg",
+        "https://m.media-amazon.com/images/I/71FirstImgL._AC_SL1200_.jpg",
         "https://m.media-amazon.com/images/I/81SecondImgL._AC_SX425_.jpg",
     ]
 
@@ -246,7 +246,7 @@ def test_extract_twister_context_and_ajax_url():
     assert ctx["unavailable_asins"] == ["B0UNAVAIL9"]
     assert ctx["all_variant_asins"] == ["B0HLLBYPTX", "B0BQ23C32D", "B0UNAVAIL9"]
     assert "B0OTHERMDL" not in ctx["all_variant_asins"]
-    assert ctx["variant_labels"]["B0BQ23C32D"] == {"Color": "Silver"}
+    assert ctx["variant_labels"]["B0BQ23C32D"] == {"color": "Silver"}
 
     from amazon.parsers import build_twister_ajax_url
 
@@ -377,7 +377,12 @@ def test_redis_pipeline_marks_siblings_crawled_and_fans_out():
     pipeline = RedisIngestionPipeline(save_to_redis=True, push_to_backend_queue=True)
     pipeline.redis_service = mock_svc
 
-    envelope = json.dumps({"family_id": "B0PARENT01", "variant_dimensions": {"Color": "Black"}, "variants": []})
+    envelope = json.dumps({
+        "family_id": "B0PARENT01",
+        "discount_percent": 30.0,
+        "variant_dimensions": {"color": "Black"},
+        "variants": [],
+    })
     item = ProductDetailItem(
         sku="B0HLLBYPTX",
         url="https://www.amazon.ae/dp/B0HLLBYPTX/",
@@ -397,19 +402,21 @@ def test_redis_pipeline_marks_siblings_crawled_and_fans_out():
         variants=[
             {
                 "sku": "B0HLLBYPTX",
-                "url": "https://www.amazon.ae/dp/B0HLLBYPTX",
+                "url": "https://www.amazon.ae/dp/B0HLLBYPTX/",
                 "current_price": 999.0,
                 "original_price": 1099.0,
+                "discount_percent": 30.0,
                 "in_stock": True,
-                "dimensions": {"Color": "Black"},
+                "dimensions": {"color": "Black"},
             },
             {
                 "sku": "B0SIBLINGA",
                 "url": "https://www.amazon.ae/dp/B0SIBLINGA",
                 "current_price": 899.0,
                 "original_price": 899.0,
+                "discount_percent": 0.0,
                 "in_stock": True,
-                "dimensions": {"Color": "Blue"},
+                "dimensions": {"color": "Blue"},
             },
         ],
     )
@@ -424,8 +431,10 @@ def test_redis_pipeline_marks_siblings_crawled_and_fans_out():
     pushed_records = [json.loads(call.args[0]) for call in mock_svc.push_to_ingestion_queue.call_args_list]
     assert [r["StoreSku"] for r in pushed_records] == ["B0HLLBYPTX", "B0SIBLINGA"]
     assert pushed_records[1]["CurrentPrice"] == 899.0
+    assert pushed_records[1]["Url"] == "https://www.amazon.ae/dp/B0SIBLINGA/"
     sibling_attrs = json.loads(pushed_records[1]["RawAttributesJson"])
-    assert sibling_attrs["variant_dimensions"] == {"Color": "Blue"}
+    assert sibling_attrs["variant_dimensions"] == {"color": "Blue"}
+    assert sibling_attrs["discount_percent"] == 0.0
     assert "variants" not in sibling_attrs
 
 
@@ -535,4 +544,34 @@ def test_alt_images_thumbnail_upgrade_fallback():
         "https://m.media-amazon.com/images/I/71FirstImgL._AC_SL1500_.jpg",
         "https://m.media-amazon.com/images/I/81SecondImgL._AC_SL1500_.jpg",
     ]
+
+
+def test_hero_image_first_and_skips_11_icon_hashes():
+    html = """
+    <html><body>
+      <span id="productTitle">Laptop</span>
+      <img id="landingImage" data-old-hires="https://m.media-amazon.com/images/I/91HeroImgL._AC_SL1500_.jpg" />
+      <div id="altImages">
+        <ul>
+          <li class="imageThumbnail"><img src="https://m.media-amazon.com/images/I/11UiIconHash._SS40_.png" /></li>
+          <li class="imageThumbnail"><img src="https://m.media-amazon.com/images/I/71SecondImgL._SS40_.jpg" /></li>
+        </ul>
+      </div>
+    </body></html>
+    """
+    parsed = parse_pdp_page(html, asin="B0HERO0001", country=AE_COUNTRY)
+    assert parsed["images"] == [
+        "https://m.media-amazon.com/images/I/91HeroImgL._AC_SL1500_.jpg",
+        "https://m.media-amazon.com/images/I/71SecondImgL._AC_SL1500_.jpg",
+    ]
+
+
+def test_variant_urls_are_canonicalized():
+    from amazon.parsers import build_variants_payload
+
+    parsed = {"sku": "B0VARURL01", "current_price": 100.0, "original_price": 100.0, "in_stock": True}
+    ctx = {"all_variant_asins": ["B0VARURL01", "B0VARURL02"], "unavailable_asins": [], "variant_labels": {}}
+    variants = build_variants_payload(parsed, ctx, domain="www.amazon.ae")
+    assert variants[0]["url"] == "https://www.amazon.ae/dp/B0VARURL01/"
+    assert variants[1]["url"] == "https://www.amazon.ae/dp/B0VARURL02/"
 

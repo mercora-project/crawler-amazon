@@ -6,6 +6,7 @@ from itemadapter import ItemAdapter
 
 from amazon.services.contracts import ScrapedListingRecord, iso_utc_now
 from amazon.services.redis_service import RedisService
+from amazon.services.tools import canonicalize_url
 
 logger = logging.getLogger("AmazonPipelines")
 
@@ -140,11 +141,12 @@ class RedisIngestionPipeline:
                 var_envelope = dict(base_envelope)
                 var_envelope.pop("variants", None)
                 var_envelope["variant_dimensions"] = var.get("dimensions") or {}
+                var_envelope["discount_percent"] = var.get("discount_percent")
 
                 var_record = ScrapedListingRecord(
                     StoreId=store_id,
                     StoreSku=var_sku,
-                    Url=var.get("url") or "",
+                    Url=canonicalize_url(var.get("url") or ""),
                     RawTitle=data.get("title") or "",
                     RawBrand=data.get("brand"),
                     CurrentPrice=var.get("current_price"),

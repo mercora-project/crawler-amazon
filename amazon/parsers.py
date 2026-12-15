@@ -11,6 +11,7 @@ from amazon.services.tools import (
     canonicalize_url,
     clean_title,
     extract_model_and_mpn,
+    extract_storage_and_ram,
     normalize_brand,
     normalize_specs,
     parse_price as _tools_parse_price,
@@ -246,21 +247,10 @@ def _extract_images(sel: Selector, html: str = "") -> List[str]:
             seen_assets.add(key)
             urls.append(u)
 
-    for item in _extract_color_images_initial(html):
-        if isinstance(item, dict):
-            _add(item.get("hiRes") or item.get("large"))
-
-    if len(urls) <= 1:
-        for thumb in sel.css("#altImages li.imageThumbnail img::attr(src)").getall():
-            lower_thumb = thumb.lower()
-            if "play-icon" in lower_thumb or "360_icon" in lower_thumb or lower_thumb.endswith(".gif"):
-                continue
-            upgraded = re.sub(r"\._[^/]+_\.(?=[a-z]+(?:[?#]|$))", "._AC_SL1500_.", thumb, flags=re.IGNORECASE)
-            _add(upgraded)
-
-    _add(sel.css("#landingImage::attr(data-old-hires)").get())
-
-    if not urls:
+    hero_hires = sel.css("#landingImage::attr(data-old-hires)").get()
+    if hero_hires:
+        _add(hero_hires)
+    else:
         dynamic_raw = sel.css("#landingImage::attr(data-a-dynamic-image)").get()
         if dynamic_raw:
             try:
@@ -274,10 +264,51 @@ def _extract_images(sel: Selector, html: str = "") -> List[str]:
             except Exception:
                 pass
 
+    for item in _extract_color_images_initial(html):
+        if isinstance(item, dict):
+            _add(item.get("hiRes") or item.get("large"))
+
+    if len(urls) <= 1:
+        for thumb in sel.css("#altImages li.imageThumbnail img::attr(src)").getall():
+            lower_thumb = thumb.lower()
+            if (
+                "play-icon" in lower_thumb
+                or "360_icon" in lower_thumb
+                or "transparent-pixel" in lower_thumb
+                or lower_thumb.endswith(".gif")
+            ):
+                continue
+            asset_match = ASSET_ID_RE.search(thumb)
+            if asset_match and asset_match.group(1).startswith("11"):
+                continue
+            upgraded = re.sub(r"\._[^/]+_\.(?=[a-z]+(?:[?#]|$))", "._AC_SL1500_.", thumb, flags=re.IGNORECASE)
+            _add(upgraded)
+
     if not urls:
         _add(sel.css("#landingImage::attr(src)").get())
 
     return urls
+
+
+DIM_KEY_ALIASES = {
+    "colour": "color",
+    "storage_capacity": "storage",
+    "internal_memory": "storage",
+    "memory_storage_capacity": "storage",
+    "ram_size": "ram",
+    "ram_memory_installed": "ram",
+    "ram_memory_installed_size": "ram",
+    "installed_ram_memory_size": "ram",
+}
+
+
+def _normalize_dim_key(raw: str) -> str:
+    cleaned = _clean_text(raw).rstrip(":").strip().lower()
+    cleaned = re.sub(r"[\s\-]+", "_", cleaned)
+    if cleaned.endswith("_name"):
+        cleaned = cleaned[:-5]
+    cleaned = cleaned.strip("_")
+    return DIM_KEY_ALIASES.get(cleaned, cleaned)
 
 
 def _extract_regional_spec(title: str, specs_dict: Dict[str, str]) -> Optional[str]:
@@ -305,26 +336,35 @@ def _extract_variant_dimensions(sel: Selector, title: str, specs_dict: Dict[str,
     dims: Dict[str, str] = {}
 
     for block in sel.css('#twister div[id^="variation_"], #twister_feature_div div[id^="variation_"]'):
-        label = _clean_text(" ".join(block.css(".a-form-label::text").getall())).rstrip(":").strip()
-        if not label:
-            block_id = block.attrib.get("id", "")
-            label = block_id.replace("variation_", "").replace("_name", "").replace("_", " ").strip().title()
+        raw_label = _clean_text(" ".join(block.css(".a-form-label::text").getall()))
+        if not raw_label:
+            raw_label = block.attrib.get("id", "").replace("variation_", "")
+        key = _normalize_dim_key(raw_label)
         value = _clean_text(" ".join(block.css(".selection::text").getall()))
-        if label and value:
-            dims[label] = value
+        if key and value:
+            dims[key] = value
 
     for row in sel.css('#twister-plus-inline-twister div[id^="inline-twister-row-"], div[id^="inline-twister-row-"]'):
-        label = _clean_text(
+        raw_label = _clean_text(
             row.css('.dimension-heading::text, span[id^="inline-twister-dim-title-"]::text').get()
-        ).rstrip(":").strip()
-        if not label:
-            row_id = row.attrib.get("id", "")
-            label = row_id.replace("inline-twister-row-", "").replace("_name", "").replace("_", " ").strip().title()
+        )
+        if not raw_label:
+            raw_label = row.attrib.get("id", "").replace("inline-twister-row-", "")
+        key = _normalize_dim_key(raw_label)
         value = _clean_text(
             row.css('.inline-twister-expanded-dimension-text::text, span[id^="inline-twister-expanded-dimension-text-"]::text').get()
         )
-        if label and value and label not in dims:
-            dims[label] = value
+        if key and value and key not in dims:
+            dims[key] = value
+
+    storage, ram = extract_storage_and_ram(specs_dict, title)
+    if storage and "storage" not in dims:
+        dims["storage"] = storage
+    if ram and "ram" not in dims:
+        dims["ram"] = ram
+    screen_size = specs_dict.get("Screen Size")
+    if screen_size and "screen_size" not in dims:
+        dims["screen_size"] = screen_size
 
     regional_spec = _extract_regional_spec(title, specs_dict)
     if regional_spec:
@@ -588,7 +628,7 @@ def parse_pdp_page(
 
 
 def _dim_key_to_label(raw_key: str) -> str:
-    return raw_key.replace("_name", "").replace("_", " ").strip().title()
+    return _normalize_dim_key(raw_key)
 
 
 def extract_twister_context(html: str, current_asin: str, include_styles: bool = False) -> Dict[str, Any]:
@@ -626,15 +666,12 @@ def extract_twister_context(html: str, current_asin: str, include_styles: bool =
         twister_containers = sel.css(", ".join(allowed_selectors))
 
     for row in twister_containers:
-        row_label = _clean_text(
+        raw_row_label = _clean_text(
             row.css('.a-form-label::text, .dimension-heading::text, span[id^="inline-twister-dim-title-"]::text').get()
-        ).rstrip(":").strip()
-        if not row_label:
-            row_id = row.attrib.get("id", "")
-            if row_id:
-                row_label = _dim_key_to_label(
-                    row_id.replace("variation_", "").replace("inline-twister-row-", "")
-                )
+        )
+        if not raw_row_label:
+            raw_row_label = row.attrib.get("id", "").replace("variation_", "").replace("inline-twister-row-", "")
+        row_label = _normalize_dim_key(raw_row_label) if raw_row_label else ""
 
         for node in row.css("li[data-asin], div[data-asin], [data-csa-c-item-id]"):
             if not include_styles and _is_style_node(node):
@@ -893,7 +930,7 @@ def build_variants_payload(
 
         variants.append({
             "sku": var_asin,
-            "url": f"https://{domain}/dp/{var_asin}",
+            "url": canonicalize_url(f"https://{domain}/dp/{var_asin}"),
             "current_price": curr_price,
             "original_price": orig_price,
             "discount_percent": discount_pct,
