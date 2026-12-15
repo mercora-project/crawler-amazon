@@ -88,6 +88,16 @@ class RedisIngestionPipeline:
 
         self.redis_service.mark_crawled("amazon", c_code, sku)
 
+        variants = data.get("variants") or []
+        discovered_key = self.redis_service.get_discovered_set_key("amazon", c_code)
+        for var in variants:
+            var_sku = var.get("sku")
+            if not var_sku:
+                continue
+            if self.redis_service.client:
+                self.redis_service.client.sadd(discovered_key, var_sku)
+            self.redis_service.mark_crawled("amazon", c_code, var_sku)
+
         if self.push_to_backend_queue:
             store_id = data.get("store_id")
             if not store_id:
@@ -97,6 +107,9 @@ class RedisIngestionPipeline:
             raw_attrs = data.get("raw_attributes_json")
             if not raw_attrs:
                 raw_attrs = json.dumps(data.get("specifications") or {}, ensure_ascii=False)
+
+            crawled_at = data.get("scraped_at_utc") or iso_utc_now()
+            currency = data.get("currency") or "AED"
 
             record = ScrapedListingRecord(
                 StoreId=store_id,
@@ -110,9 +123,39 @@ class RedisIngestionPipeline:
                 SellerName=data.get("seller_name"),
                 IsPrimeOrExpress=bool(data.get("express_delivery", False)),
                 RawAttributesJson=raw_attrs,
-                CrawledAt=data.get("scraped_at_utc") or iso_utc_now(),
-                Currency=data.get("currency") or "AED",
+                CrawledAt=crawled_at,
+                Currency=currency,
             )
             self.redis_service.push_to_ingestion_queue(record.to_json(), queue_key=self.backend_queue_key)
+
+            try:
+                base_envelope = json.loads(raw_attrs)
+            except Exception:
+                base_envelope = {}
+
+            for var in variants:
+                var_sku = var.get("sku")
+                if not var_sku or var_sku == sku:
+                    continue
+                var_envelope = dict(base_envelope)
+                var_envelope.pop("variants", None)
+                var_envelope["variant_dimensions"] = var.get("dimensions") or {}
+
+                var_record = ScrapedListingRecord(
+                    StoreId=store_id,
+                    StoreSku=var_sku,
+                    Url=var.get("url") or "",
+                    RawTitle=data.get("title") or "",
+                    RawBrand=data.get("brand"),
+                    CurrentPrice=var.get("current_price"),
+                    OriginalPrice=var.get("original_price"),
+                    InStock=bool(var.get("in_stock", False)),
+                    SellerName=data.get("seller_name"),
+                    IsPrimeOrExpress=bool(data.get("express_delivery", False)),
+                    RawAttributesJson=json.dumps(var_envelope, ensure_ascii=False),
+                    CrawledAt=crawled_at,
+                    Currency=currency,
+                )
+                self.redis_service.push_to_ingestion_queue(var_record.to_json(), queue_key=self.backend_queue_key)
 
         return item

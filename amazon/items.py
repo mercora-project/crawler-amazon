@@ -43,3 +43,4 @@ class ProductDetailItem:
     store_id: Optional[str] = None
     raw_attributes_json: Optional[str] = None
     scraped_at_utc: str = ""
+    variants: Optional[list] = None

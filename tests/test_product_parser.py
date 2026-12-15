@@ -9,6 +9,7 @@ from amazon.middlewares import is_amazon_captcha_response
 from amazon.parsers import (
     extract_asin,
     extract_sibling_variant_asins,
+    extract_twister_context,
     parse_pdp_page,
     parse_price,
 )
@@ -207,61 +208,331 @@ def test_extract_siblings_skips_style_name_by_default():
     ]
 
 
-def test_product_spider_direct_mode_defaults_and_variant_yield(monkeypatch):
+def test_extract_twister_context_and_ajax_url():
+    html = """
+    <html><body>
+      <div id="twister-plus-inline-twister">
+        <div id="inline-twister-row-color_name">
+          <span class="dimension-heading">Color:</span>
+          <ul>
+            <li data-asin="B0HLLBYPTX" class="swatchSelect"><img alt="Black" /></li>
+            <li data-asin="B0BQ23C32D" class="swatchAvailable"><img alt="Silver" /></li>
+            <li data-asin="B0UNAVAIL9" class="a-button-disabled"><img alt="Gold" /></li>
+          </ul>
+        </div>
+        <div id="inline-twister-row-style_name">
+          <span class="dimension-heading">Style:</span>
+          <ul>
+            <li data-asin="B0OTHERMDL" class="swatchAvailable"><img alt="Lite" /></li>
+          </ul>
+        </div>
+      </div>
+      <script>
+        var twisterInit = {
+          "parentAsin": "B0PARENT99",
+          "productTypeDefinition": "CELLULAR_PHONE",
+          "productGroupID": "wireless_display_on_website",
+          "dimensions": ["color_name"],
+          "dimensionValuesDisplayData": {"B0HLLBYPTX": ["Black"], "B0BQ23C32D": ["Silver"]}
+        };
+      </script>
+    </body></html>
+    """
+    ctx = extract_twister_context(html, "B0HLLBYPTX", include_styles=False)
+    assert ctx["parent_asin"] == "B0PARENT99"
+    assert ctx["product_type_definition"] == "CELLULAR_PHONE"
+    assert ctx["product_group_id"] == "wireless_display_on_website"
+    assert ctx["available_asins"] == ["B0HLLBYPTX", "B0BQ23C32D"]
+    assert ctx["unavailable_asins"] == ["B0UNAVAIL9"]
+    assert ctx["all_variant_asins"] == ["B0HLLBYPTX", "B0BQ23C32D", "B0UNAVAIL9"]
+    assert "B0OTHERMDL" not in ctx["all_variant_asins"]
+    assert ctx["variant_labels"]["B0BQ23C32D"] == {"Color": "Silver"}
+
+    from amazon.parsers import build_twister_ajax_url
+
+    url = build_twister_ajax_url(
+        parent_asin=ctx["parent_asin"],
+        landing_asin="B0HLLBYPTX",
+        variant_asins=ctx["available_asins"],
+        product_type_definition=ctx["product_type_definition"],
+        product_group_id=ctx["product_group_id"],
+    )
+    assert "twisterDimensionSlotsDefault" in url
+    assert "asinList=B0HLLBYPTX%2CB0BQ23C32D" in url
+    assert "productTypeDefinition=CELLULAR_PHONE" in url
+    assert "productGroupId=wireless_display_on_website" in url
+
+
+def test_parse_twister_ajax_response_stream():
+    from amazon.parsers import parse_twister_ajax_response
+
+    raw = (
+        '&&&{"ASIN":"B0HLLBYPTX","Value":{"content":{"twisterSlotJson":{"price":"AED 1,299.00","isAvailable":true,"inStock":true},'
+        '"twisterSlotDiv":"<span class=\\"apex-basisprice-value\\"><span class=\\"a-offscreen\\">AED 1,599.00</span></span>"}}}'
+        '&&&{"ASIN":"B0BQ23C32D","Value":{"content":{"twisterSlotJson":{"price":"","isAvailable":false,"inStock":false},'
+        '"twisterSlotDiv":"<span>Currently unavailable</span>"}}}'
+    )
+    parsed = parse_twister_ajax_response(raw)
+    assert parsed["B0HLLBYPTX"] == {
+        "current_price": 1299.0,
+        "original_price": 1599.0,
+        "in_stock": True,
+    }
+    assert parsed["B0BQ23C32D"] == {
+        "current_price": None,
+        "original_price": None,
+        "in_stock": False,
+    }
+
+
+def test_product_spider_option_a_single_sku_multi_variant_and_error_fallback(monkeypatch):
+    from twisted.python.failure import Failure
+
     monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "amazon.settings")
     settings = get_project_settings()
     crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="ae", asins="B0SINGLE01", save_to_redis="false")
+    assert spider.discover_variants is True
 
-    # Default in direct mode: discover_variants=False
-    spider_default = ProductSpider.from_crawler(crawler, asins="B0HLLBYPTX", save_to_redis="false")
-    assert spider_default.direct_mode is True
-    assert spider_default.discover_variants is False
-
-    # Explicit discover_variants=True yields ProductDetailItem + same-model sibling requests
-    spider = ProductSpider.from_crawler(
-        crawler,
-        countries="ae",
-        asins="B0HLLBYPTX",
-        max_items="2",
-        discover_variants="true",
-        save_to_redis="false",
-    )
-    spider.seen_asins.add("B0HLLBYPTX")
-    spider.scheduled_count = 1
-
-    html = """
+    # 1. Single-SKU PDP yields 1 ProductDetailItem immediately with no Twister AJAX
+    single_html = """
     <html><body>
-      <span id="productTitle">Test Phone</span>
+      <span id="productTitle">Single Item</span>
+      <div id="availability"><span>In Stock</span></div>
+      <input id="add-to-cart-button" type="submit" />
+      <div id="corePrice_feature_div"><span class="a-price"><span class="a-offscreen">AED 250.00</span></span></div>
+    </body></html>
+    """
+    req_single = scrapy.Request(
+        "https://www.amazon.ae/dp/B0SINGLE01",
+        meta={"asin": "B0SINGLE01", "country": AE_COUNTRY, "category": None},
+    )
+    resp_single = HtmlResponse(url=req_single.url, request=req_single, body=single_html.encode("utf-8"), encoding="utf-8")
+    out_single = list(spider.parse_pdp(resp_single))
+    assert len(out_single) == 1
+    assert isinstance(out_single[0], ProductDetailItem)
+    assert len(out_single[0].variants) == 1
+    assert out_single[0].variants[0]["sku"] == "B0SINGLE01"
+
+    # 2. Multi-variant PDP schedules exactly 1 Twister AJAX request
+    multi_html = """
+    <html><body>
+      <span id="productTitle">Multi Item</span>
       <div id="availability"><span>In Stock</span></div>
       <input id="add-to-cart-button" type="submit" />
       <div id="corePrice_feature_div"><span class="a-price"><span class="a-offscreen">AED 999.00</span></span></div>
       <div id="twister-plus-inline-twister">
         <div id="inline-twister-row-color_name">
           <ul>
-            <li data-asin="B0SIBLINGA" class="swatchAvailable"></li>
-            <li data-asin="B0SIBLINGB" class="swatchAvailable"></li>
-          </ul>
-        </div>
-        <div id="inline-twister-row-style_name">
-          <ul>
-            <li data-asin="B0OTHERMDL" class="swatchAvailable"></li>
+            <li data-asin="B0HLLBYPTX" class="swatchSelect"><img alt="Black" /></li>
+            <li data-asin="B0SIBLINGA" class="swatchAvailable"><img alt="Blue" /></li>
           </ul>
         </div>
       </div>
     </body></html>
     """
-    req = scrapy.Request(
+    req_multi = scrapy.Request(
         "https://www.amazon.ae/dp/B0HLLBYPTX",
         meta={"asin": "B0HLLBYPTX", "country": AE_COUNTRY, "category": None},
     )
-    resp = HtmlResponse(url=req.url, request=req, body=html.encode("utf-8"), encoding="utf-8")
+    resp_multi = HtmlResponse(url=req_multi.url, request=req_multi, body=multi_html.encode("utf-8"), encoding="utf-8")
+    out_multi = list(spider.parse_pdp(resp_multi))
+    assert len(out_multi) == 1
+    assert isinstance(out_multi[0], scrapy.Request)
+    ajax_req = out_multi[0]
+    assert ajax_req.meta["is_ajax"] is True
+    assert ajax_req.meta["referer"] == "https://www.amazon.ae/dp/B0HLLBYPTX"
 
-    outputs = list(spider.parse_pdp(resp))
-    items = [o for o in outputs if isinstance(o, ProductDetailItem)]
-    requests = [o for o in outputs if isinstance(o, scrapy.Request)]
+    # 3. parse_twister_variants yields 1 ProductDetailItem with both variants
+    ajax_body = (
+        '&&&{"ASIN":"B0HLLBYPTX","Value":{"content":{"twisterSlotJson":{"price":"AED 999.00","isAvailable":true,"inStock":true},"twisterSlotDiv":""}}}'
+        '&&&{"ASIN":"B0SIBLINGA","Value":{"content":{"twisterSlotJson":{"price":"AED 899.00","isAvailable":true,"inStock":true},"twisterSlotDiv":""}}}'
+    )
+    ajax_resp = HtmlResponse(url=ajax_req.url, request=ajax_req, body=ajax_body.encode("utf-8"), encoding="utf-8")
+    out_twister = list(spider.parse_twister_variants(ajax_resp))
+    assert len(out_twister) == 1
+    item = out_twister[0]
+    assert isinstance(item, ProductDetailItem)
+    assert [v["sku"] for v in item.variants] == ["B0HLLBYPTX", "B0SIBLINGA"]
+    assert item.variants[1]["current_price"] == 899.0
 
-    assert len(items) == 1
-    assert items[0].sku == "B0HLLBYPTX"
-    assert len(requests) == 1
-    assert requests[0].meta["asin"] == "B0SIBLINGA"
-    assert requests[0].meta["referer"] == "https://www.amazon.ae/dp/B0HLLBYPTX"
+    # 4. handle_twister_error still yields 1 ProductDetailItem gracefully
+    err_failure = Failure(RuntimeError("timeout"))
+    err_failure.request = ajax_req
+    out_err = list(spider.handle_twister_error(err_failure))
+    assert len(out_err) == 1
+    assert isinstance(out_err[0], ProductDetailItem)
+    assert out_err[0].variants[0]["current_price"] == 999.0
+
+
+def test_redis_pipeline_marks_siblings_crawled_and_fans_out():
+    from unittest.mock import MagicMock
+    from amazon.pipelines import RedisIngestionPipeline
+
+    mock_client = MagicMock()
+    mock_svc = MagicMock()
+    mock_svc.client = mock_client
+    mock_svc.get_discovered_set_key.return_value = "mercora:amazon:ae:discovered_skus"
+
+    pipeline = RedisIngestionPipeline(save_to_redis=True, push_to_backend_queue=True)
+    pipeline.redis_service = mock_svc
+
+    envelope = json.dumps({"family_id": "B0PARENT01", "variant_dimensions": {"Color": "Black"}, "variants": []})
+    item = ProductDetailItem(
+        sku="B0HLLBYPTX",
+        url="https://www.amazon.ae/dp/B0HLLBYPTX/",
+        title="Test Phone",
+        brand="Huawei",
+        current_price=999.0,
+        original_price=1099.0,
+        currency="AED",
+        country_code="ae",
+        in_stock=True,
+        seller_name="Amazon.ae",
+        express_delivery=True,
+        specifications={"Color": "Black"},
+        store_id="11111111-1111-1111-1111-111111111111",
+        raw_attributes_json=envelope,
+        scraped_at_utc="2026-12-15T00:00:00+00:00",
+        variants=[
+            {
+                "sku": "B0HLLBYPTX",
+                "url": "https://www.amazon.ae/dp/B0HLLBYPTX",
+                "current_price": 999.0,
+                "original_price": 1099.0,
+                "in_stock": True,
+                "dimensions": {"Color": "Black"},
+            },
+            {
+                "sku": "B0SIBLINGA",
+                "url": "https://www.amazon.ae/dp/B0SIBLINGA",
+                "current_price": 899.0,
+                "original_price": 899.0,
+                "in_stock": True,
+                "dimensions": {"Color": "Blue"},
+            },
+        ],
+    )
+
+    pipeline.process_item(item)
+
+    mock_svc.mark_crawled.assert_any_call("amazon", "ae", "B0HLLBYPTX")
+    mock_svc.mark_crawled.assert_any_call("amazon", "ae", "B0SIBLINGA")
+    mock_client.sadd.assert_any_call("mercora:amazon:ae:discovered_skus", "B0SIBLINGA")
+    assert mock_svc.push_to_ingestion_queue.call_count == 2
+
+    pushed_records = [json.loads(call.args[0]) for call in mock_svc.push_to_ingestion_queue.call_args_list]
+    assert [r["StoreSku"] for r in pushed_records] == ["B0HLLBYPTX", "B0SIBLINGA"]
+    assert pushed_records[1]["CurrentPrice"] == 899.0
+    sibling_attrs = json.loads(pushed_records[1]["RawAttributesJson"])
+    assert sibling_attrs["variant_dimensions"] == {"Color": "Blue"}
+    assert "variants" not in sibling_attrs
+
+
+def test_pricetopay_whole_fraction_and_discount_percent():
+    html = """
+    <html><body>
+      <span id="productTitle">Gaming Mouse</span>
+      <div id="availability"><span>In Stock</span></div>
+      <input id="add-to-cart-button" type="submit" />
+      <div id="corePriceDisplay_desktop_feature_div">
+        <span class="priceToPay">
+          <span class="a-offscreen"></span>
+          <span class="a-price-whole">188<span class="a-price-decimal">.</span></span>
+          <span class="a-price-fraction">99</span>
+        </span>
+        <span class="a-price a-text-price" data-a-strike="true">
+          <span class="a-offscreen">AED 269.99</span>
+        </span>
+        <span class="apex-basisprice-value"><span class="a-offscreen">AED 269.99</span></span>
+      </div>
+    </body></html>
+    """
+    parsed = parse_pdp_page(html, asin="B0PRICETP1", country=AE_COUNTRY)
+    assert parsed["current_price"] == 188.99
+    assert parsed["original_price"] == 269.99
+    attrs = json.loads(parsed["raw_attributes_json"])
+    assert attrs["discount_percent"] == 30.0
+
+
+def test_top_level_and_variant_price_reconciliation():
+    from amazon.parsers import attach_variants_to_parsed, build_variants_payload
+
+    parsed = {
+        "sku": "B0ACTIVE01",
+        "current_price": 269.99,
+        "original_price": 269.99,
+        "in_stock": True,
+        "raw_attributes_json": json.dumps({"variant_dimensions": {"Color": "Black"}}),
+    }
+    ctx = {
+        "all_variant_asins": ["B0ACTIVE01"],
+        "unavailable_asins": [],
+        "variant_labels": {"B0ACTIVE01": {"Color": "Black"}},
+    }
+    twister_prices = {
+        "B0ACTIVE01": {"current_price": 188.99, "original_price": 269.99, "in_stock": True},
+    }
+    variants = build_variants_payload(parsed, ctx, twister_prices)
+    attach_variants_to_parsed(parsed, variants)
+
+    assert parsed["current_price"] == 188.99
+    assert parsed["original_price"] == 269.99
+    assert parsed["variants"][0]["current_price"] == 188.99
+    assert parsed["variants"][0]["discount_percent"] == 30.0
+    attrs = json.loads(parsed["raw_attributes_json"])
+    assert attrs["discount_percent"] == 30.0
+
+
+def test_cross_style_unavailable_variants_filtered():
+    html = """
+    <html><body>
+      <div id="twister-plus-inline-twister">
+        <div id="inline-twister-row-color_name">
+          <span class="dimension-heading">Color:</span>
+          <ul>
+            <li data-asin="B0PROBLACK" class="swatchSelect"></li>
+            <li data-asin="B0HLL6HRWP" class="a-button-unavailable"></li>
+            <li data-asin="B0PROSILVR" class="a-button-unavailable"></li>
+          </ul>
+        </div>
+      </div>
+      <script>
+        var twisterInit = {
+          "parentAsin": "B0PARENT01",
+          "dimensions": ["color_name", "style_name"],
+          "dimensionValuesDisplayData": {
+            "B0PROBLACK": ["Obsidian Black", "nova 16s Pro"],
+            "B0HLL6HRWP": ["Crystal Blue", "nova 16s"],
+            "B0PROSILVR": ["Moonlight Silver", "nova 16s Pro"]
+          }
+        };
+      </script>
+    </body></html>
+    """
+    ctx = extract_twister_context(html, "B0PROBLACK", include_styles=False)
+    assert "B0HLL6HRWP" not in ctx["unavailable_asins"]
+    assert "B0HLL6HRWP" not in ctx["all_variant_asins"]
+    assert "B0PROSILVR" in ctx["unavailable_asins"]
+
+
+def test_alt_images_thumbnail_upgrade_fallback():
+    html = """
+    <html><body>
+      <span id="productTitle">Headphones</span>
+      <div id="altImages">
+        <ul>
+          <li class="imageThumbnail"><img src="https://m.media-amazon.com/images/I/71FirstImgL._SS40_.jpg" /></li>
+          <li class="imageThumbnail"><img src="https://m.media-amazon.com/images/I/81SecondImgL._AC_US40_.jpg" /></li>
+          <li class="imageThumbnail"><img src="https://m.media-amazon.com/images/G/01/play-icon-overlay.png" /></li>
+          <li class="imageThumbnail"><img src="https://m.media-amazon.com/images/I/91Spinner.gif" /></li>
+        </ul>
+      </div>
+    </body></html>
+    """
+    parsed = parse_pdp_page(html, asin="B0ALTIMG01", country=AE_COUNTRY)
+    assert parsed["images"] == [
+        "https://m.media-amazon.com/images/I/71FirstImgL._AC_SL1500_.jpg",
+        "https://m.media-amazon.com/images/I/81SecondImgL._AC_SL1500_.jpg",
+    ]
+

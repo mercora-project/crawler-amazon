@@ -109,3 +109,10 @@ def test_redis_service_keys_and_amazon_captcha_detection():
         "https://www.amazon.ae/dp/B0DGHMNQ5Z",
         b"<html><head><title>Apple iPhone 16 Pro Max</title></head></html>",
     ) is False
+
+
+def test_normalize_specs_cellular_5g_not_grams():
+    from amazon.services.tools import normalize_specs
+
+    normalized = normalize_specs({"Cellular Technology": "5.5G", "Item Weight": "698g"})
+    assert normalized == {"Cellular Technology": "5.5G", "Item Weight": "698 g"}

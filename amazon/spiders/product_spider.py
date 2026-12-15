@@ -1,4 +1,3 @@
-import json
 import logging
 import time
 from typing import Any, Dict, List, Optional
@@ -7,12 +6,21 @@ from scrapy import signals
 from scrapy.exceptions import DontCloseSpider
 
 from amazon.items import ProductDetailItem
-from amazon.parsers import extract_asin, extract_sibling_variant_asins, parse_pdp_page
+from amazon.parsers import (
+    attach_variants_to_parsed,
+    build_twister_ajax_url,
+    build_variants_payload,
+    extract_asin,
+    extract_twister_context,
+    parse_pdp_page,
+    parse_twister_ajax_response,
+)
 from amazon.services.redis_service import RedisService
 
 logger = logging.getLogger("AmazonProductSpider")
 
 REDIS_BATCH_SIZE = 16
+MAX_TWISTER_ASINS = 50
 
 
 def _parse_bool(val: Optional[str]) -> Optional[bool]:
@@ -71,7 +79,7 @@ class ProductSpider(scrapy.Spider):
         self.push_to_backend_queue = _parse_bool(push_to_backend_queue)
 
         self.direct_mode = bool(self.asins_list or self.urls_list)
-        self.discover_variants = False if self.direct_mode else True
+        self.discover_variants = True
         self.idle_timeout = 30.0
         self.redis_host = "localhost"
         self.redis_port = 6379
@@ -102,13 +110,11 @@ class ProductSpider(scrapy.Spider):
         return spider
 
     def _init_from_settings(self, settings) -> None:
-        if self._discover_variants_arg is not None:
-            self.discover_variants = self._discover_variants_arg
-        elif self.direct_mode:
-            self.discover_variants = False
-        else:
-            self.discover_variants = settings.getbool("DISCOVER_VARIANT_ASINS", True)
-
+        self.discover_variants = (
+            self._discover_variants_arg
+            if self._discover_variants_arg is not None
+            else settings.getbool("DISCOVER_VARIANT_ASINS", True)
+        )
         self.idle_timeout = settings.getfloat("QUEUE_IDLE_TIMEOUT", 30.0)
         self.redis_host = settings.get("REDIS_HOST", "localhost")
         self.redis_port = settings.getint("REDIS_PORT", 6379)
@@ -267,56 +273,9 @@ class ProductSpider(scrapy.Spider):
 
         self.logger.info("Idle timeout (%.1fs) reached. Closing ProductSpider.", self.idle_timeout)
 
-    def _enqueue_sibling_variants_redis(
-        self,
-        siblings: List[str],
-        country: Dict[str, Any],
-        category: Optional[Dict[str, Any]],
-    ) -> None:
-        if not siblings or not self.effective_save_to_redis:
-            return
-
-        svc = self._get_redis_service()
-        if not svc:
-            return
-
-        c_code = country.get("code", "ae").lower()
-        domain = country.get("domain", "www.amazon.ae")
-
-        for sibling_asin in siblings:
-            if sibling_asin in self.seen_asins:
-                continue
-            self.seen_asins.add(sibling_asin)
-            svc.push_discovered_item(
-                "amazon",
-                c_code,
-                {
-                    "sku": sibling_asin,
-                    "url": f"https://{domain}/dp/{sibling_asin}",
-                    "country_code": c_code,
-                    "category_id": (category or {}).get("id", ""),
-                    "category_name": (category or {}).get("name", ""),
-                },
-            )
-
-    def parse_pdp(self, response):
-        asin = response.meta["asin"]
-        country = response.meta["country"]
-        category = response.meta.get("category")
-        self.seen_asins.add(asin)
-
-        parsed = parse_pdp_page(response.text, asin=asin, country=country, category=category)
-
-        if not parsed["title"] or (parsed["in_stock"] and parsed["current_price"] is None):
-            self.logger.warning(
-                "Incomplete PDP for %s (%s): title=%r, current_price=%r",
-                asin,
-                response.url,
-                parsed["title"],
-                parsed["current_price"],
-            )
-
-        yield ProductDetailItem(
+    @staticmethod
+    def _build_product_item(parsed: Dict[str, Any]) -> ProductDetailItem:
+        return ProductDetailItem(
             sku=parsed["sku"],
             url=parsed["url"],
             title=parsed["title"],
@@ -338,33 +297,93 @@ class ProductSpider(scrapy.Spider):
             category_name=parsed["category_name"],
             raw_attributes_json=parsed["raw_attributes_json"],
             scraped_at_utc=parsed["scraped_at_utc"],
+            variants=parsed.get("variants"),
         )
 
-        if self.discover_variants:
-            siblings = extract_sibling_variant_asins(response.text, asin, include_styles=self.include_styles)
-            if siblings:
-                self.logger.info("Discovered %d sibling variant ASIN(s) for %s: %s", len(siblings), asin, siblings)
-            else:
-                self.logger.debug("Discovered 0 sibling variant ASINs for %s", asin)
+    def parse_pdp(self, response):
+        asin = response.meta["asin"]
+        country = response.meta["country"]
+        category = response.meta.get("category")
+        domain = country.get("domain", "www.amazon.ae")
+        self.seen_asins.add(asin)
 
-            if self.direct_mode:
-                c_code = country.get("code", "ae").lower()
-                for sibling_asin in siblings:
-                    if sibling_asin in self.seen_asins:
-                        continue
-                    if self.max_items is not None and self.scheduled_count >= self.max_items:
-                        break
-                    self.seen_asins.add(sibling_asin)
-                    target: Dict[str, Any] = {"sku": sibling_asin, "country_code": c_code}
-                    if category:
-                        target["category_id"] = category.get("id", "")
-                        target["category_name"] = category.get("name", "")
-                    req = self._make_pdp_request(target, referer=response.url)
-                    if req:
-                        self.scheduled_count += 1
-                        yield req
-            else:
-                self._enqueue_sibling_variants_redis(siblings, country, category)
+        parsed = parse_pdp_page(response.text, asin=asin, country=country, category=category)
+
+        if not parsed["title"] or (parsed["in_stock"] and parsed["current_price"] is None):
+            self.logger.warning(
+                "Incomplete PDP for %s (%s): title=%r, current_price=%r",
+                asin,
+                response.url,
+                parsed["title"],
+                parsed["current_price"],
+            )
+
+        twister_ctx = extract_twister_context(response.text, asin, include_styles=self.include_styles)
+        for var_asin in twister_ctx["all_variant_asins"]:
+            self.seen_asins.add(var_asin)
+
+        if (
+            self.discover_variants
+            and len(twister_ctx["all_variant_asins"]) > 1
+            and twister_ctx["available_asins"]
+        ):
+            ajax_url = build_twister_ajax_url(
+                parent_asin=twister_ctx["parent_asin"],
+                landing_asin=asin,
+                variant_asins=twister_ctx["available_asins"][:MAX_TWISTER_ASINS],
+                product_type_definition=twister_ctx["product_type_definition"],
+                product_group_id=twister_ctx["product_group_id"],
+                domain=domain,
+            )
+            yield scrapy.Request(
+                url=ajax_url,
+                callback=self.parse_twister_variants,
+                errback=self.handle_twister_error,
+                dont_filter=True,
+                meta={
+                    "is_ajax": True,
+                    "referer": response.url,
+                    "parsed": parsed,
+                    "twister_ctx": twister_ctx,
+                    "country": country,
+                },
+            )
+            return
+
+        variants = build_variants_payload(parsed, twister_ctx, twister_prices=None, domain=domain)
+        attach_variants_to_parsed(parsed, variants)
+        yield self._build_product_item(parsed)
+
+    def parse_twister_variants(self, response):
+        parsed = response.meta["parsed"]
+        twister_ctx = response.meta["twister_ctx"]
+        country = response.meta["country"]
+        domain = country.get("domain", "www.amazon.ae")
+
+        twister_prices = parse_twister_ajax_response(response.text)
+        variants = build_variants_payload(parsed, twister_ctx, twister_prices, domain=domain)
+        attach_variants_to_parsed(parsed, variants)
+
+        in_stock_count = sum(1 for v in variants if v.get("in_stock"))
+        self.logger.info(
+            "Twister variants for %s: %d total (%d in stock)",
+            parsed["sku"],
+            len(variants),
+            in_stock_count,
+        )
+        yield self._build_product_item(parsed)
+
+    def handle_twister_error(self, failure):
+        meta = failure.request.meta
+        parsed = meta["parsed"]
+        twister_ctx = meta["twister_ctx"]
+        country = meta["country"]
+        domain = country.get("domain", "www.amazon.ae")
+
+        self.logger.warning("Twister AJAX failed for %s (%s); falling back to PDP price", parsed["sku"], failure.value)
+        variants = build_variants_payload(parsed, twister_ctx, twister_prices=None, domain=domain)
+        attach_variants_to_parsed(parsed, variants)
+        yield self._build_product_item(parsed)
 
     def handle_request_error(self, failure):
         asin = failure.request.meta.get("asin", "UNKNOWN")

@@ -198,7 +198,10 @@ def normalize_specs(specs: Optional[Dict[str, Any]]) -> Dict[str, str]:
         val_str = re.sub(r'(?i)\b(\d+(?:\.\d+)?)\s*(?:in|inch|inches|")(?!\w)', r"\1 in", val_str)
         val_str = re.sub(r"(?i)\b(\d+(?:\.\d+)?)\s*(?:cm|centimeters?|centimetres?)\b", r"\1 cm", val_str)
         val_str = re.sub(r"(?i)\b(\d+(?:\.\d+)?)\s*(kg|kilograms?)\b", r"\1 kg", val_str)
-        val_str = re.sub(r"(?i)\b(\d+(?:\.\d+)?)\s*(g|grams?)\b", r"\1 g", val_str)
+        key_lower = key_str.lower()
+        if "cellular" not in key_lower and "network" not in key_lower:
+            val_str = re.sub(r"(?i)\b(\d+(?:\.\d+)?)\s*grams?\b", r"\1 g", val_str)
+            val_str = re.sub(r"\b(\d+(?:\.\d+)?)\s*g\b", r"\1 g", val_str)
         val_str = re.sub(r"(?i)\b(\d+)\s*(hz)\b", r"\1Hz", val_str)
 
         # Standardize casing for key
