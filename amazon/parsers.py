@@ -1064,14 +1064,35 @@ def parse_search_results_page(
 
         sponsored_labels = [
             _clean_text(t).lower()
-            for t in card.css(".puis-label-popover-default ::text, .s-label-popover-default ::text").getall()
+            for t in card.css(
+                ".puis-label-popover-default ::text, "
+                ".s-label-popover-default ::text, "
+                ".puis-sponsored-label-text ::text"
+            ).getall()
         ]
-        if "sponsored" in sponsored_labels:
+        if "sponsored" in sponsored_labels or card.css(".puis-sponsored-label-text"):
             continue
 
-        title = clean_title(_clean_text(" ".join(card.css("h2 span::text, h2 a span::text").getall())))
+        title_raw = ""
+        for title_css in (
+            '[data-cy="title-recipe"] a h2',
+            "a h2",
+            "h2 a",
+        ):
+            linked_nodes = card.css(title_css)
+            if linked_nodes:
+                title_raw = _node_text(linked_nodes[0])
+                if title_raw:
+                    break
+        if not title_raw:
+            title_raw = _clean_text(" ".join(card.css("h2 span::text").getall()))
+
+        title = clean_title(title_raw)
         if not title:
             continue
+
+        raw_brand = _clean_text(card.css('div[data-cy="title-recipe"] h2.a-size-mini span::text').get())
+        brand = normalize_brand(raw_brand) if (raw_brand and raw_brand.lower() not in IGNORED_BRANDS) else None
 
         selling_price = _extract_card_selling_price(card)
         basis_price = _first_price(
@@ -1099,7 +1120,7 @@ def parse_search_results_page(
             "sku": sku,
             "url": canonicalize_url(f"https://{domain}/dp/{sku}"),
             "title": title,
-            "brand": None,
+            "brand": brand,
             "price": price,
             "sale_price": sale_price,
             "is_buyable": is_buyable,
@@ -1138,29 +1159,52 @@ def parse_child_browse_nodes(
     children: List[Dict[str, str]] = []
     seen_nodes = set()
 
-    for link in sel.css(
-        "#departments a[href], "
-        "#s-refinements a[href], "
-        ".apb-browse-refinements-indent-2 a[href], "
-        '#nav-subnav a[href*="node="]'
-    ):
+    def _try_add_link(link: Selector) -> None:
         if link.css(".s-back-arrow") or link.css("span.a-text-bold"):
-            continue
+            return
         aria_label = (link.attrib.get("aria-label") or "").strip().lower()
         if aria_label.startswith("go back"):
-            continue
+            return
 
         label = _node_text(link)
         if not label or "any department" in label.lower():
-            continue
+            return
 
         href = link.attrib.get("href") or ""
         nid = extract_browse_node_id(href)
         if not nid or nid == current_node_id or nid in ancestors or nid in seen_nodes:
-            continue
+            return
 
         seen_nodes.add(nid)
         children.append({"node_id": nid, "name": label})
+
+    dept_items = sel.css("#departments li")
+    has_active = bool(sel.css("#departments span.a-text-bold"))
+    passed_active = False
+
+    if dept_items:
+        for li in dept_items:
+            if li.css("span.a-text-bold") and not li.css(".s-back-arrow"):
+                passed_active = True
+                continue
+            for link in li.css("a[href]"):
+                if has_active and not passed_active:
+                    li_cls = li.attrib.get("class", "")
+                    link_cls = link.attrib.get("class", "")
+                    if (
+                        "s-navigation-indent-2" not in li_cls
+                        and "s-navigation-indent-2" not in link_cls
+                        and not li.css(".s-navigation-indent-2")
+                    ):
+                        continue
+                _try_add_link(link)
+    else:
+        for link in sel.css("#departments a[href]"):
+            _try_add_link(link)
+
+    if not children:
+        for link in sel.css(".apb-browse-refinements-indent-2 a[href]"):
+            _try_add_link(link)
 
     return children
 

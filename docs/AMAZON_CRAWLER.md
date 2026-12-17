@@ -69,8 +69,8 @@ Rather than crawling separate ~2 MB `/dp/{ASIN}` pages for every sibling variant
 ### Phase 1 Browse-Node Discovery (`category_urls`)
 
 - Builds search URLs via `build_browse_node_search_url`: `https://www.amazon.ae/s?rh=n%3A<NODE_ID>&fs=true` (+ `&s=<sort>` and `&page=<N>`).
-- `parse_search_results_page` filters out `AdHolder` / `sp-sponsored-result` / `"Sponsored"` cards, extracts `.a-offscreen` or `.a-price-whole`+`.a-price-fraction` selling prices (excluding struck-through basis prices), marks OOS/no-price cards as `is_buyable=False`, and emits 14-field `DiscoveredUrlItem`s.
-- `parse_child_browse_nodes` extracts child nodes from `#departments`, `#s-refinements`, `.apb-browse-refinements-indent-2`, and `#nav-subnav` while skipping self, ancestors, `span.a-text-bold`, and `.s-back-arrow` / `"Any Department"` links.
+- `parse_search_results_page` filters out `AdHolder` / `sp-sponsored-result` / `.puis-sponsored-label-text` / `"Sponsored"` cards, extracts linked `[data-cy="title-recipe"]` titles without duplicating separate `h2.a-size-mini` brand headings (normalizing optional `brand` when present), extracts `.a-offscreen` or `.a-price-whole`+`.a-price-fraction` selling prices (excluding struck-through basis prices), marks OOS/no-price cards as `is_buyable=False`, and emits 14-field `DiscoveredUrlItem`s.
+- `parse_child_browse_nodes` scopes strictly to `#departments` (only collecting child links appearing after the active `span.a-text-bold` node or under `.s-navigation-indent-2`, falling back to `.apb-browse-refinements-indent-2` only when `#departments` yields none) while skipping self, ancestors, and `.s-back-arrow` / `"Any Department"` links.
 - Configured starter `CATEGORIES` in `amazon/settings.py`: `health_personal_care` (`11601440031`), `diet_nutrition` (`12373019031`).
 
 ### `category_urls` Spider `-a` Arguments

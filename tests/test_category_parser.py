@@ -241,3 +241,62 @@ def test_redis_pipeline_routes_discovered_url_item():
     assert args[0] == "amazon"
     assert args[1] == "ae"
     assert args[2]["sku"] == "B0FULL0001"
+
+
+def test_parse_child_browse_nodes_prevents_category_escape():
+    html = """
+    <html><body>
+      <div id="nav-subnav">
+        <a href="/s?rh=n%3A99900000001">Beauty &amp; Fragrance</a>
+      </div>
+      <div id="s-refinements">
+        <a href="/s?rh=n%3A88800000001">Deals &amp; Discounts</a>
+      </div>
+      <div id="departments">
+        <ul>
+          <li><a href="/s?rh=n%3A11601440031">Health &amp; Personal Care</a></li>
+          <li><a href="/s?rh=n%3A77700000001">Medical Supplies (Sibling Above)</a></li>
+          <li><span class="a-text-bold">Diet &amp; Nutrition</span></li>
+          <li><a href="/s?rh=n%3A12373020031">Protein Powders</a></li>
+          <li><a href="/b/?ie=UTF8&node=12373021031">Vitamins &amp; Supplements</a></li>
+        </ul>
+      </div>
+    </body></html>
+    """
+    children = parse_child_browse_nodes(
+        html,
+        current_node_id="12373019031",
+        ancestor_node_ids={"11601440031"},
+    )
+    assert children == [
+        {"node_id": "12373020031", "name": "Protein Powders"},
+        {"node_id": "12373021031", "name": "Vitamins & Supplements"},
+    ]
+
+
+def test_parse_search_results_title_recipe_no_brand_doubling_and_puis_sponsored():
+    html = """
+    <html><body>
+      <div data-component-type="s-search-result" data-asin="B0PUISAD01">
+        <span class="puis-sponsored-label-text">Sponsored</span>
+        <div data-cy="title-recipe">
+          <h2 class="a-size-mini"><span>AdBrand</span></h2>
+          <a href="/dp/B0PUISAD01"><h2><span>AdBrand Creatine</span></h2></a>
+        </div>
+        <span class="a-price"><span class="a-offscreen">AED 50.00</span></span>
+      </div>
+
+      <div data-component-type="s-search-result" data-asin="B0RECIPE01">
+        <div data-cy="title-recipe">
+          <h2 class="a-size-mini"><span>OPTIMUM NUTRITION</span></h2>
+          <a href="/dp/B0RECIPE01"><h2><span>Optimum Nutrition Gold Standard 100% Whey Protein</span></h2></a>
+        </div>
+        <span class="a-price"><span class="a-offscreen">AED 279.00</span></span>
+      </div>
+    </body></html>
+    """
+    items = parse_search_results_page(html, country=AE_COUNTRY, category=SAMPLE_CAT)
+    assert len(items) == 1
+    assert items[0]["sku"] == "B0RECIPE01"
+    assert items[0]["title"] == "Optimum Nutrition Gold Standard 100% Whey Protein"
+    assert items[0]["brand"] == "Optimum Nutrition"
