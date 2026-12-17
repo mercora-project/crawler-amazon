@@ -3,7 +3,7 @@ import html as html_lib
 import json
 import re
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 from scrapy import Selector
 
 from amazon.services.tools import (
@@ -963,4 +963,205 @@ def attach_variants_to_parsed(parsed_pdp: Dict[str, Any], variants: List[Dict[st
     envelope["variants"] = variants
     parsed_pdp["raw_attributes_json"] = json.dumps(envelope, ensure_ascii=False)
     return parsed_pdp
+
+
+def extract_browse_node_id(value: str) -> Optional[str]:
+    if not value:
+        return None
+    text = value.strip()
+    if text.isdigit():
+        return text
+
+    parsed = urlparse(text)
+    qs = parse_qs(parsed.query)
+
+    for rh_val in qs.get("rh", []):
+        decoded_rh = unquote(rh_val)
+        nodes = re.findall(r"\bn:(\d+)\b", decoded_rh)
+        if nodes:
+            return nodes[-1]
+
+    for node_val in qs.get("node", []):
+        cleaned = node_val.strip()
+        if cleaned.isdigit():
+            return cleaned
+
+    decoded = unquote(text)
+    rh_nodes = re.findall(r"\bn:(\d+)\b", decoded)
+    if rh_nodes:
+        return rh_nodes[-1]
+
+    m_node = re.search(r"[?&]node=(\d+)", decoded)
+    return m_node.group(1) if m_node else None
+
+
+def build_browse_node_search_url(
+    node_id: str,
+    page: int = 1,
+    domain: str = "www.amazon.ae",
+    sort: Optional[str] = None,
+) -> str:
+    params = [("rh", f"n:{node_id}"), ("fs", "true")]
+    if sort:
+        params.append(("s", sort))
+    if page > 1:
+        params.append(("page", str(page)))
+    return f"https://{domain}/s?{urlencode(params)}"
+
+
+def _extract_card_selling_price(card: Selector) -> Optional[float]:
+    for css in (
+        "span.a-price:not(.a-text-price):not([data-a-strike='true']) .a-offscreen::text",
+    ):
+        for raw in card.css(css).getall():
+            val = parse_price(raw)
+            if val is not None:
+                return val
+
+    for price_node in card.css(".a-price:not(.a-text-price):not([data-a-strike='true'])"):
+        raw_whole = _clean_text(" ".join(price_node.css(".a-price-whole::text").getall()))
+        whole_digits = re.sub(r"[^\d]", "", raw_whole)
+        if whole_digits:
+            raw_frac = _clean_text(" ".join(price_node.css(".a-price-fraction::text").getall()))
+            frac_digits = re.sub(r"[^\d]", "", raw_frac)
+            combined = f"{whole_digits}.{frac_digits}" if frac_digits else whole_digits
+            val = parse_price(combined)
+            if val is not None:
+                return val
+
+    return None
+
+
+def parse_search_results_page(
+    html: str,
+    country: Dict[str, Any],
+    category: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    if not html:
+        return []
+
+    sel = Selector(text=html)
+    domain = country.get("domain", "www.amazon.ae")
+    c_code = country.get("code", "ae")
+    c_prefix = country.get("prefix", "ae-en")
+    currency = country.get("currency", "AED")
+    store_id = country.get("store_id")
+    cat_id = category.get("id", "")
+    cat_name = category.get("name", "")
+
+    results: List[Dict[str, Any]] = []
+    seen_skus = set()
+    utc_now = datetime.now(timezone.utc).isoformat()
+
+    for card in sel.css('div[data-component-type="s-search-result"][data-asin]'):
+        sku = (card.attrib.get("data-asin") or "").strip().upper()
+        if not sku or not VALID_ASIN_RE.match(sku) or sku in seen_skus:
+            continue
+
+        classes = card.attrib.get("class", "").split()
+        if "AdHolder" in classes or card.css('[data-component-type="sp-sponsored-result"]'):
+            continue
+
+        sponsored_labels = [
+            _clean_text(t).lower()
+            for t in card.css(".puis-label-popover-default ::text, .s-label-popover-default ::text").getall()
+        ]
+        if "sponsored" in sponsored_labels:
+            continue
+
+        title = clean_title(_clean_text(" ".join(card.css("h2 span::text, h2 a span::text").getall())))
+        if not title:
+            continue
+
+        selling_price = _extract_card_selling_price(card)
+        basis_price = _first_price(
+            card,
+            (
+                "span.a-price.a-text-price .a-offscreen::text",
+                "span.a-price[data-a-strike='true'] .a-offscreen::text",
+            ),
+        )
+
+        card_text_lower = _node_text(card).lower()
+        explicitly_unavailable = "currently unavailable" in card_text_lower or "out of stock" in card_text_lower
+
+        if selling_price is not None and not explicitly_unavailable:
+            sale_price = selling_price
+            price = basis_price if (basis_price is not None and basis_price >= selling_price) else selling_price
+            is_buyable = True
+        else:
+            sale_price = None
+            price = None
+            is_buyable = False
+
+        seen_skus.add(sku)
+        results.append({
+            "sku": sku,
+            "url": canonicalize_url(f"https://{domain}/dp/{sku}"),
+            "title": title,
+            "brand": None,
+            "price": price,
+            "sale_price": sale_price,
+            "is_buyable": is_buyable,
+            "category_id": cat_id,
+            "category_name": cat_name,
+            "country_code": c_code,
+            "country_prefix": c_prefix,
+            "currency": currency,
+            "store_id": store_id,
+            "discovered_at_utc": utc_now,
+        })
+
+    return results
+
+
+def parse_search_next_page(html: str, domain: str = "www.amazon.ae") -> Optional[str]:
+    if not html:
+        return None
+    sel = Selector(text=html)
+    href = sel.css("a.s-pagination-next:not(.s-pagination-disabled)::attr(href)").get()
+    if not href:
+        return None
+    return urljoin(f"https://{domain}", href.strip())
+
+
+def parse_child_browse_nodes(
+    html: str,
+    current_node_id: str,
+    ancestor_node_ids: Optional[set] = None,
+) -> List[Dict[str, str]]:
+    if not html:
+        return []
+
+    sel = Selector(text=html)
+    ancestors = ancestor_node_ids or set()
+    children: List[Dict[str, str]] = []
+    seen_nodes = set()
+
+    for link in sel.css(
+        "#departments a[href], "
+        "#s-refinements a[href], "
+        ".apb-browse-refinements-indent-2 a[href], "
+        '#nav-subnav a[href*="node="]'
+    ):
+        if link.css(".s-back-arrow") or link.css("span.a-text-bold"):
+            continue
+        aria_label = (link.attrib.get("aria-label") or "").strip().lower()
+        if aria_label.startswith("go back"):
+            continue
+
+        label = _node_text(link)
+        if not label or "any department" in label.lower():
+            continue
+
+        href = link.attrib.get("href") or ""
+        nid = extract_browse_node_id(href)
+        if not nid or nid == current_node_id or nid in ancestors or nid in seen_nodes:
+            continue
+
+        seen_nodes.add(nid)
+        children.append({"node_id": nid, "name": label})
+
+    return children
+
 

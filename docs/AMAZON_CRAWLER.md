@@ -8,8 +8,8 @@ Standalone Scrapy project (`mercora-crawler-amazon`) targeting **Amazon.ae (`ae`
 
 ## 1. Status & Scope
 
-- **Implemented**: Phase 2 (`products` spider — `ProductSpider` in `amazon/spiders/product_spider.py`), PDP parser, Twister AJAX variant pricing, and `RedisIngestionPipeline`.
-- **Planned**: Phase 1 (`category_urls` spider for Amazon.ae browse nodes; `CATEGORIES = {}` placeholder in `amazon/settings.py`).
+- **Implemented (Phase 1)**: `category_urls` spider (`CategoryUrlSpider` in `amazon/spiders/category_url_spider.py`) for Amazon.ae browse-node search discovery (`/s?rh=n:<NODE_ID>&fs=true`) with recursive child node traversal (`MAX_SUBCATEGORY_DEPTH = 2`), sponsored ad filtering, and `DiscoveredUrlItem` emission.
+- **Implemented (Phase 2)**: `products` spider (`ProductSpider` in `amazon/spiders/product_spider.py`), PDP parser, Option A Twister AJAX variant pricing, and `RedisIngestionPipeline`.
 
 ---
 
@@ -60,8 +60,32 @@ Rather than crawling separate ~2 MB `/dp/{ASIN}` pages for every sibling variant
 | `DOWNLOAD_DELAY` / `DOWNLOAD_DELAY_JITTER` | `1.5` / `0.5` | Base delay with jitter |
 | `AUTOTHROTTLE_ENABLED` | `True` | `START=1.5`, `MAX=30.0`, `TARGET=1.5` |
 | `PROXY_ENV_VAR` / `PROXY_ROTATE_EVERY` | `MERCORA_PROXY_AE` / `15` | Session rotation threshold |
+| `MAX_PAGES_PER_CATEGORY` | `20` | Max search pages per browse node |
+| `MAX_CONSECUTIVE_EMPTY_PAGES` | `2` | Stop guard after consecutive zero-new pages |
+| `CRAWL_SUBCATEGORIES` / `MAX_SUBCATEGORY_DEPTH` | `True` / `2` | Recursive child browse-node traversal |
 | `DISCOVER_VARIANT_ASINS` | `True` | Enables single Twister AJAX call |
 | `QUEUE_IDLE_TIMEOUT` | `30.0` | Seconds to wait on empty Redis queue |
+
+### Phase 1 Browse-Node Discovery (`category_urls`)
+
+- Builds search URLs via `build_browse_node_search_url`: `https://www.amazon.ae/s?rh=n%3A<NODE_ID>&fs=true` (+ `&s=<sort>` and `&page=<N>`).
+- `parse_search_results_page` filters out `AdHolder` / `sp-sponsored-result` / `"Sponsored"` cards, extracts `.a-offscreen` or `.a-price-whole`+`.a-price-fraction` selling prices (excluding struck-through basis prices), marks OOS/no-price cards as `is_buyable=False`, and emits 14-field `DiscoveredUrlItem`s.
+- `parse_child_browse_nodes` extracts child nodes from `#departments`, `#s-refinements`, `.apb-browse-refinements-indent-2`, and `#nav-subnav` while skipping self, ancestors, `span.a-text-bold`, and `.s-back-arrow` / `"Any Department"` links.
+- Configured starter `CATEGORIES` in `amazon/settings.py`: `health_personal_care` (`11601440031`), `diet_nutrition` (`12373019031`).
+
+### `category_urls` Spider `-a` Arguments
+
+| Argument | Example | Description |
+| :--- | :--- | :--- |
+| `countries` | `ae` | Comma-separated country codes (default `DEFAULT_COUNTRIES`) |
+| `categories` | `health_personal_care,diet_nutrition` | Comma-separated category keys from `CATEGORIES` |
+| `nodes` | `11601440031,12373019031` | Direct browse node IDs (skips default `CATEGORIES`) |
+| `urls` | `https://www.amazon.ae/.../b/?node=12373019031` | Raw Amazon.ae `/b/` or `/s` URLs (`extract_browse_node_id`) |
+| `max_pages` | `10` | Override `MAX_PAGES_PER_CATEGORY` |
+| `subcategories` | `true` / `false` | Override `CRAWL_SUBCATEGORIES` |
+| `max_depth` | `2` | Override `MAX_SUBCATEGORY_DEPTH` |
+| `sorts` | `exact-aware-popularity-rank,price-asc-rank` | Optional comma-separated sort keys |
+| `save_to_redis` | `true` / `false` | Override `SAVE_TO_REDIS` |
 
 ### `products` Spider `-a` Arguments
 
@@ -84,10 +108,16 @@ Rather than crawling separate ~2 MB `/dp/{ASIN}` pages for every sibling variant
 # List spiders
 uv run scrapy list
 
-# Smoke test (skip Redis, write JSONL)
+# Phase 1: Dry run (skip Redis, write JSONL)
+uv run scrapy crawl category_urls -a countries=ae -a categories=diet_nutrition -a max_pages=2 -a subcategories=false -a save_to_redis=false -O data/smoke_cat.jsonl
+
+# Phase 1: Push discovered ASINs to Redis
+uv run scrapy crawl category_urls -a countries=ae -a categories=health_personal_care,diet_nutrition -a max_pages=10
+
+# Phase 2: Smoke test (skip Redis, write JSONL)
 uv run scrapy crawl products -a countries=ae -a asins=B0HLLBYPTX,B09TQG813W -a save_to_redis=false -O data/smoke_pdp.jsonl
 
-# Redis queue consumer mode
+# Phase 2: Redis queue consumer mode
 uv run scrapy crawl products -a countries=ae -a limit=100
 
 # Run unit tests

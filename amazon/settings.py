@@ -53,6 +53,10 @@ REDIS_KEY_PREFIX = "mercora"
 BACKEND_QUEUE_KEY = "mercora:scraped_listings_queue"
 
 DEFAULT_COUNTRIES = ["ae"]
+MAX_PAGES_PER_CATEGORY = 20
+MAX_CONSECUTIVE_EMPTY_PAGES = 2
+CRAWL_SUBCATEGORIES = True
+MAX_SUBCATEGORY_DEPTH = 2
 DISCOVER_VARIANT_ASINS = True
 QUEUE_IDLE_TIMEOUT = 30.0
 
@@ -60,6 +64,7 @@ COUNTRIES = {
     "ae": {
         "code": "ae",
         "name": "United Arab Emirates",
+        "prefix": "ae-en",
         "domain": "www.amazon.ae",
         "currency": "AED",
         "store_id": "11111111-1111-1111-1111-111111111111",
@@ -67,7 +72,18 @@ COUNTRIES = {
 }
 
 IGNORED_BRANDS = {"generic", "unbranded", "no brand", "oem", "unknown", "other"}
-CATEGORIES = {}
+CATEGORIES = {
+    "health_personal_care": {
+        "id": "health_personal_care",
+        "name": "Health & Personal Care",
+        "node_id": "11601440031",
+    },
+    "diet_nutrition": {
+        "id": "diet_nutrition",
+        "name": "Diet & Nutrition Products",
+        "node_id": "12373019031",
+    },
+}
 
 LOG_LEVEL = "INFO"
 FEED_EXPORT_ENCODING = "utf-8"

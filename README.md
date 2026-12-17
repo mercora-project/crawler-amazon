@@ -2,9 +2,10 @@
 
 Standalone Scrapy crawler (`mercora-crawler-amazon`) for **Amazon.ae (`ae`, `AED`)**, built with `uv`, `Scrapy`, `curl_cffi` (`AsyncSession`), and `Redis`.
 
+- **Phase 1 (`category_urls`)**: Discovers organic ASINs and canonical `/dp/{ASIN}/` URLs from Amazon.ae browse-node search grids (`/s?rh=n:<NODE_ID>&fs=true`) and child subcategories, pushing deduplicated targets to `mercora:amazon:ae:urls_to_crawl`.
 - **Phase 2 (`products`)**: Scrapes Amazon.ae PDPs (`/dp/{ASIN}`) and fetches all same-model variant prices/stock via a single Twister AJAX call (`twisterDimensionSlotsDefault`), fanning out each variant as a `ScrapedListingRecord` onto `mercora:scraped_listings_queue`.
 
-For middleware, Twister Option A, and parser details, see [docs/AMAZON_CRAWLER.md](docs/AMAZON_CRAWLER.md).
+For middleware, browse-node discovery, Twister Option A, and parser details, see [docs/AMAZON_CRAWLER.md](docs/AMAZON_CRAWLER.md).
 
 ---
 
@@ -26,19 +27,25 @@ cp .env.example .env
 
 ---
 
-## Running `products`
+## Running Spiders
 
 ```bash
-# List spiders
+# List spiders (category_urls, products)
 uv run scrapy list
 
-# Direct smoke test (skip Redis, export JSONL)
+# Phase 1: Dry run on a single browse node (skip Redis, export JSONL)
+uv run scrapy crawl category_urls -a countries=ae -a categories=diet_nutrition -a max_pages=2 -a subcategories=false -a save_to_redis=false -O data/smoke_cat.jsonl
+
+# Phase 1: Discover browse nodes into Redis
+uv run scrapy crawl category_urls -a countries=ae -a categories=health_personal_care,diet_nutrition -a max_pages=10
+
+# Phase 1: Discover directly from raw Amazon.ae node ID or URL
+uv run scrapy crawl category_urls -a nodes=12373019031 -a max_pages=5
+
+# Phase 2: Direct smoke test (skip Redis, export JSONL)
 uv run scrapy crawl products -a countries=ae -a asins=B0HLLBYPTX,B09TQG813W -a save_to_redis=false -O data/smoke_pdp.jsonl
 
-# Direct smoke test pushing to Redis & backend queue
-uv run scrapy crawl products -a countries=ae -a asins=B09TQG813W
-
-# Redis queue consumer mode (pops from mercora:amazon:ae:urls_to_crawl)
+# Phase 2: Redis queue consumer mode (pops from mercora:amazon:ae:urls_to_crawl)
 uv run scrapy crawl products -a countries=ae -a limit=100
 ```
 
@@ -46,7 +53,7 @@ uv run scrapy crawl products -a countries=ae -a limit=100
 
 ## Configuration & Testing
 
-`amazon/settings.py` is the single source of truth for `COUNTRIES`, `CATEGORIES`, `CURL_CFFI_IMPERSONATE`, `SESSION_WARMUP_ENABLED`, `DISCOVER_VARIANT_ASINS`, and Redis settings.
+`amazon/settings.py` is the single source of truth for `COUNTRIES`, `CATEGORIES`, `MAX_PAGES_PER_CATEGORY`, `MAX_SUBCATEGORY_DEPTH`, `CURL_CFFI_IMPERSONATE`, `SESSION_WARMUP_ENABLED`, `DISCOVER_VARIANT_ASINS`, and Redis settings.
 
 ```bash
 uv run pytest -v

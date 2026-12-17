@@ -19,7 +19,9 @@ def test_settings_load_cleanly(monkeypatch):
     assert settings.getfloat("DOWNLOAD_DELAY") == 1.5
     assert settings.get("BACKEND_QUEUE_KEY") == "mercora:scraped_listings_queue"
     assert "ae" in settings.getdict("COUNTRIES")
-    assert settings.getdict("CATEGORIES") == {}
+    categories = settings.getdict("CATEGORIES")
+    assert "health_personal_care" in categories
+    assert "diet_nutrition" in categories
 
 
 def test_items_and_scraped_listing_record_contract():
