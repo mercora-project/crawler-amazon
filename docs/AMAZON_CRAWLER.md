@@ -1,5 +1,7 @@
 # Amazon.ae Crawler Technical Reference
 
+> **Global Standard**: Follows [docs/CRAWLER_BLUEPRINT.md](../../docs/CRAWLER_BLUEPRINT.md).
+
 Standalone Scrapy project (`mercora-crawler-amazon`) targeting **Amazon.ae (`ae`, `AED`, `StoreId: 11111111-1111-1111-1111-111111111111`)**. All configuration lives in [`amazon/settings.py`](../amazon/settings.py).
 
 ---
