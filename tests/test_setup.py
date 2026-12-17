@@ -21,8 +21,21 @@ def test_settings_load_cleanly(monkeypatch):
     assert "ae" in settings.getdict("COUNTRIES")
     assert settings.getdict("COUNTRIES")["ae"]["store_id"] == get_store_id("amazon", "ae")
     categories = settings.getdict("CATEGORIES")
-    assert "health_personal_care" in categories
-    assert "diet_nutrition" in categories
+    expected_keys = [
+        "electronics",
+        "mobiles",
+        "tablets",
+        "wearables",
+        "computers",
+        "video_games",
+        "mda_clp",
+        "small_appliances",
+        "vacuums_floor_care",
+    ]
+    assert list(categories.keys()) == expected_keys
+    for key in expected_keys:
+        node_id = str(categories[key].get("node_id") or "")
+        assert node_id.isdigit() and len(node_id) > 0
 
 
 def test_get_store_id_deterministic_and_env_override(monkeypatch):

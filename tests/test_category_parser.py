@@ -171,7 +171,17 @@ def test_category_spider_init_and_zero_new_pagination_stop(monkeypatch):
 
     # Default categories from settings
     spider_default = CategoryUrlSpider.from_crawler(crawler, countries="ae", save_to_redis="false")
-    assert [c["id"] for c in spider_default.target_categories] == ["health_personal_care", "diet_nutrition"]
+    assert [c["id"] for c in spider_default.target_categories] == [
+        "electronics",
+        "mobiles",
+        "tablets",
+        "wearables",
+        "computers",
+        "video_games",
+        "mda_clp",
+        "small_appliances",
+        "vacuums_floor_care",
+    ]
 
     # Direct -a urls=... & -a nodes=...
     spider_direct = CategoryUrlSpider.from_crawler(
@@ -314,14 +324,14 @@ def test_redis_pop_start_job_formats():
 
     mock_client.lpop.side_effect = [
         '["ae", "sa"]',
-        '{"countries": ["ae"], "categories": ["diet_nutrition"], "max_pages": 5}',
+        '{"countries": ["ae"], "categories": ["small_appliances"], "max_pages": 5}',
         "ae,sa",
         None,
     ]
     assert svc.pop_start_job("amazon") == {"countries": ["ae", "sa"]}
     assert svc.pop_start_job("amazon") == {
         "countries": ["ae"],
-        "categories": ["diet_nutrition"],
+        "categories": ["small_appliances"],
         "max_pages": 5,
     }
     assert svc.pop_start_job("amazon") == {"countries": ["ae", "sa"]}
@@ -350,10 +360,10 @@ def test_category_spider_daemon_reset_and_max_runtime(monkeypatch):
 
     # Simulate an active job finishing and another job waiting in start_url
     spider.active_job_countries = ["ae"]
-    spider.visited_nodes.add(("ae", "11601440031", None))
+    spider.visited_nodes.add(("ae", "16566535031", None))
     spider.discovered_keys.add("ae:B0TEST0001")
     spider.total_discovered = 42
-    mock_svc.pop_start_job.return_value = {"countries": ["ae"], "categories": ["diet_nutrition"], "max_pages": 3}
+    mock_svc.pop_start_job.return_value = {"countries": ["ae"], "categories": ["small_appliances"], "max_pages": 3}
 
     with pytest.raises(DontCloseSpider):
         spider.spider_idle(spider)

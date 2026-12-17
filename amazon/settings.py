@@ -54,10 +54,10 @@ REDIS_KEY_PREFIX = "mercora"
 BACKEND_QUEUE_KEY = "mercora:scraped_listings_queue"
 
 DEFAULT_COUNTRIES = ["ae"]
-MAX_PAGES_PER_CATEGORY = 2000
+MAX_PAGES_PER_CATEGORY = int(os.getenv("MAX_PAGES_PER_CATEGORY", "20"))
 MAX_CONSECUTIVE_EMPTY_PAGES = 2
 CRAWL_SUBCATEGORIES = True
-MAX_SUBCATEGORY_DEPTH = 5
+MAX_SUBCATEGORY_DEPTH = int(os.getenv("MAX_SUBCATEGORY_DEPTH", "2"))
 DISCOVER_VARIANT_ASINS = True
 QUEUE_IDLE_TIMEOUT = 0.0
 DAEMON_MAX_RUNTIME_SECONDS = int(os.getenv("DAEMON_MAX_RUNTIME_SECONDS", "172800"))
@@ -77,15 +77,50 @@ COUNTRIES = {
 
 IGNORED_BRANDS = {"generic", "unbranded", "no brand", "oem", "unknown", "other"}
 CATEGORIES = {
-    "health_personal_care": {
-        "id": "health_personal_care",
-        "name": "Health & Personal Care",
-        "node_id": "11601440031",
+    "electronics": {
+        "id": "electronics",
+        "name": "All Electronics",
+        "node_id": "11601327031",
     },
-    "diet_nutrition": {
-        "id": "diet_nutrition",
-        "name": "Diet & Nutrition Products",
-        "node_id": "12373019031",
+    "mobiles": {
+        "id": "mobiles",
+        "name": "Mobile Phones",
+        "node_id": "12303750031",
+    },
+    "tablets": {
+        "id": "tablets",
+        "name": "Tablets",
+        "node_id": "12050253031",
+    },
+    "wearables": {
+        "id": "wearables",
+        "name": "Wearable Technology",
+        "node_id": "12303756031",
+    },
+    "computers": {
+        "id": "computers",
+        "name": "Computers & Accessories",
+        "node_id": "11497746031",
+    },
+    "video_games": {
+        "id": "video_games",
+        "name": "Video Games & Consoles",
+        "node_id": "11601384031",
+    },
+    "mda_clp": {
+        "id": "mda_clp",
+        "name": "Large Appliances (MDA)",
+        "node_id": "16450420031",
+    },
+    "small_appliances": {
+        "id": "small_appliances",
+        "name": "Kitchen & Home Appliances",
+        "node_id": "16566535031",
+    },
+    "vacuums_floor_care": {
+        "id": "vacuums_floor_care",
+        "name": "Vacuums & Floor Care",
+        "node_id": "12134247031",
     },
 }
 

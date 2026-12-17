@@ -34,13 +34,13 @@ cp .env.example .env
 uv run scrapy list
 
 # Phase 1: Dry run on a single browse node (skip Redis, export JSONL)
-uv run scrapy crawl category_urls -a countries=ae -a categories=diet_nutrition -a max_pages=2 -a subcategories=false -a save_to_redis=false -O data/smoke_cat.jsonl
+uv run scrapy crawl category_urls -a countries=ae -a categories=small_appliances -a max_pages=2 -a subcategories=false -a save_to_redis=false -O data/smoke_cat.jsonl
 
 # Phase 1: Discover browse nodes into Redis
-uv run scrapy crawl category_urls -a countries=ae -a categories=health_personal_care,diet_nutrition -a max_pages=10
+uv run scrapy crawl category_urls -a countries=ae -a categories=electronics,mobiles,small_appliances -a max_pages=10
 
 # Phase 1: Discover directly from raw Amazon.ae node ID or URL
-uv run scrapy crawl category_urls -a nodes=12373019031 -a max_pages=5
+uv run scrapy crawl category_urls -a nodes=16566535031 -a max_pages=5
 
 # Phase 2: Direct smoke test (skip Redis, export JSONL)
 uv run scrapy crawl products -a countries=ae -a asins=B0HLLBYPTX,B09TQG813W -a save_to_redis=false -O data/smoke_pdp.jsonl

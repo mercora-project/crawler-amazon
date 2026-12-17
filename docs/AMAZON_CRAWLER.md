@@ -71,17 +71,29 @@ Rather than crawling separate ~2 MB `/dp/{ASIN}` pages for every sibling variant
 - Builds search URLs via `build_browse_node_search_url`: `https://www.amazon.ae/s?rh=n%3A<NODE_ID>&fs=true` (+ `&s=<sort>` and `&page=<N>`).
 - `parse_search_results_page` filters out `AdHolder` / `sp-sponsored-result` / `.puis-sponsored-label-text` / `"Sponsored"` cards, extracts linked `[data-cy="title-recipe"]` titles without duplicating separate `h2.a-size-mini` brand headings (normalizing optional `brand` when present), extracts `.a-offscreen` or `.a-price-whole`+`.a-price-fraction` selling prices (excluding struck-through basis prices), marks OOS/no-price cards as `is_buyable=False`, and emits 14-field `DiscoveredUrlItem`s.
 - `parse_child_browse_nodes` scopes strictly to `#departments` (only collecting child links appearing after the active `span.a-text-bold` node or under `.s-navigation-indent-2`, falling back to `.apb-browse-refinements-indent-2` only when `#departments` yields none) while skipping self, ancestors, and `.s-back-arrow` / `"Any Department"` links.
-- Configured starter `CATEGORIES` in `amazon/settings.py`: `health_personal_care` (`11601440031`), `diet_nutrition` (`12373019031`).
+- Configured `CATEGORIES` in `amazon/settings.py`:
+
+| Category Key | Name | Node ID |
+| :--- | :--- | :--- |
+| `electronics` | All Electronics | `11601327031` |
+| `mobiles` | Mobile Phones | `12303750031` |
+| `tablets` | Tablets | `12050253031` |
+| `wearables` | Wearable Technology | `12303756031` |
+| `computers` | Computers & Accessories | `11497746031` |
+| `video_games` | Video Games & Consoles | `11601384031` |
+| `mda_clp` | Large Appliances (MDA) | `16450420031` |
+| `small_appliances` | Kitchen & Home Appliances | `16566535031` |
+| `vacuums_floor_care` | Vacuums & Floor Care | `12134247031` |
 
 ### `category_urls` Spider `-a` Arguments
 
 | Argument | Example | Description |
 | :--- | :--- | :--- |
 | `countries` | `ae` | Comma-separated country codes (default `DEFAULT_COUNTRIES`) |
-| `categories` | `health_personal_care,diet_nutrition` | Comma-separated category keys from `CATEGORIES` |
-| `nodes` | `11601440031,12373019031` | Direct browse node IDs (skips default `CATEGORIES`) |
-| `urls` | `https://www.amazon.ae/.../b/?node=12373019031` | Raw Amazon.ae `/b/` or `/s` URLs (`extract_browse_node_id`) |
-| `max_pages` | `10` | Override `MAX_PAGES_PER_CATEGORY` |
+| `categories` | `electronics,mobiles,small_appliances` | Comma-separated category keys from `CATEGORIES` |
+| `nodes` | `11601327031,16566535031` | Direct browse node IDs (skips default `CATEGORIES`) |
+| `urls` | `https://www.amazon.ae/s?rh=n%3A16566535031&fs=true` | Raw Amazon.ae `/b/` or `/s` URLs (`extract_browse_node_id`) |
+| `max_pages` | `20` | Override `MAX_PAGES_PER_CATEGORY` |
 | `subcategories` | `true` / `false` | Override `CRAWL_SUBCATEGORIES` |
 | `max_depth` | `2` | Override `MAX_SUBCATEGORY_DEPTH` |
 | `sorts` | `exact-aware-popularity-rank,price-asc-rank` | Optional comma-separated sort keys |
@@ -110,10 +122,10 @@ Rather than crawling separate ~2 MB `/dp/{ASIN}` pages for every sibling variant
 uv run scrapy list
 
 # Phase 1: Dry run (skip Redis, write JSONL)
-uv run scrapy crawl category_urls -a countries=ae -a categories=diet_nutrition -a max_pages=2 -a subcategories=false -a save_to_redis=false -O data/smoke_cat.jsonl
+uv run scrapy crawl category_urls -a countries=ae -a categories=small_appliances -a max_pages=2 -a subcategories=false -a save_to_redis=false -O data/smoke_cat.jsonl
 
 # Phase 1: Push discovered ASINs to Redis (one-shot)
-uv run scrapy crawl category_urls -a countries=ae -a categories=health_personal_care,diet_nutrition -a max_pages=10
+uv run scrapy crawl category_urls -a countries=ae -a categories=electronics,mobiles,small_appliances -a max_pages=10
 
 # Phase 2: Smoke test (skip Redis, write JSONL)
 uv run scrapy crawl products -a countries=ae -a asins=B0HLLBYPTX,B09TQG813W -a save_to_redis=false -O data/smoke_pdp.jsonl
