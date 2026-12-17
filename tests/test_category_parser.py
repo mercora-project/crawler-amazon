@@ -300,3 +300,74 @@ def test_parse_search_results_title_recipe_no_brand_doubling_and_puis_sponsored(
     assert items[0]["sku"] == "B0RECIPE01"
     assert items[0]["title"] == "Optimum Nutrition Gold Standard 100% Whey Protein"
     assert items[0]["brand"] == "Optimum Nutrition"
+
+
+def test_redis_pop_start_job_formats():
+    from unittest.mock import MagicMock
+    from amazon.services.redis_service import RedisService
+
+    svc = RedisService(host="127.0.0.1", port=6399, key_prefix="mercora")
+    mock_client = MagicMock()
+    svc.client = mock_client
+
+    assert svc.get_start_url_key("amazon") == "mercora:amazon:start_url"
+
+    mock_client.lpop.side_effect = [
+        '["ae", "sa"]',
+        '{"countries": ["ae"], "categories": ["diet_nutrition"], "max_pages": 5}',
+        "ae,sa",
+        None,
+    ]
+    assert svc.pop_start_job("amazon") == {"countries": ["ae", "sa"]}
+    assert svc.pop_start_job("amazon") == {
+        "countries": ["ae"],
+        "categories": ["diet_nutrition"],
+        "max_pages": 5,
+    }
+    assert svc.pop_start_job("amazon") == {"countries": ["ae", "sa"]}
+    assert svc.pop_start_job("amazon") is None
+
+
+def test_category_spider_daemon_reset_and_max_runtime(monkeypatch):
+    import pytest
+    import time
+    from unittest.mock import MagicMock
+    from scrapy.crawler import Crawler
+    from scrapy.exceptions import DontCloseSpider
+    from scrapy.utils.project import get_project_settings
+    from amazon.spiders.category_url_spider import CategoryUrlSpider
+
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "amazon.settings")
+    settings = get_project_settings()
+    crawler = Crawler(CategoryUrlSpider, settings)
+    spider = CategoryUrlSpider.from_crawler(crawler, daemon="true", save_to_redis="false")
+    spider.daemon_poll_interval = 0.0
+    assert spider.daemon_mode is True
+
+    mock_svc = MagicMock()
+    spider.redis_service = mock_svc
+    crawler.engine = MagicMock()
+
+    # Simulate an active job finishing and another job waiting in start_url
+    spider.active_job_countries = ["ae"]
+    spider.visited_nodes.add(("ae", "11601440031", None))
+    spider.discovered_keys.add("ae:B0TEST0001")
+    spider.total_discovered = 42
+    mock_svc.pop_start_job.return_value = {"countries": ["ae"], "categories": ["diet_nutrition"], "max_pages": 3}
+
+    with pytest.raises(DontCloseSpider):
+        spider.spider_idle(spider)
+
+    mock_svc.reset_discovered_set.assert_called_once_with("amazon", "ae")
+    assert spider.total_discovered == 0
+    assert spider.discovered_keys == set()
+    assert spider.active_job_countries == ["ae"]
+    assert spider.max_pages == 3
+    assert crawler.engine.crawl.call_count >= 1
+
+    # Simulate 48h max runtime reached when idle
+    spider.active_job_countries = []
+    mock_svc.pop_start_job.return_value = None
+    spider.started_at = time.monotonic() - spider.daemon_max_runtime - 1.0
+    spider.spider_idle(spider)  # Should return cleanly without raising DontCloseSpider
+

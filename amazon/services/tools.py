@@ -211,15 +211,31 @@ def normalize_specs(specs: Optional[Dict[str, Any]]) -> Dict[str, str]:
     return normalized
 
 
-def extract_model_and_mpn(title: Optional[str], specs: Optional[Dict[str, Any]]) -> Optional[str]:
+_INVALID_MODEL_VALUES = {"generic", "unbranded", "no brand", "oem", "unknown", "other", "n/a", "none"}
+
+
+def extract_model_and_mpn(
+    title: Optional[str],
+    specs: Optional[Dict[str, Any]],
+    brand: Optional[str] = None,
+) -> Optional[str]:
+    brand_lower = brand.strip().lower() if brand else None
     # 1. Search specs dictionary for direct model fields
     if specs:
         for k, v in specs.items():
             k_lower = k.lower().replace("_", " ")
             if k_lower in ("item model number", "model number", "model name", "mpn", "part number", "manufacturer part number", "model code"):
                 val = str(v).strip()
-                if val and len(val) >= 3:
-                    return val
+                if not val or len(val) < 3:
+                    continue
+                val_lower = val.lower()
+                if brand_lower and val_lower == brand_lower:
+                    continue
+                if val_lower in _INVALID_MODEL_VALUES:
+                    continue
+                if not any(ch.isdigit() for ch in val):
+                    continue
+                return val
 
     # 2. Check title for Apple MPN pattern (e.g. MYWJ3AE/A or MT223LL/A)
     if title:

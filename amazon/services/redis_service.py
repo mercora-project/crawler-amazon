@@ -128,6 +128,79 @@ class RedisService:
         except Exception:
             return False
 
+    def is_crawled(self, store: str, country_code: str, sku: str) -> bool:
+        if not self.client or not sku:
+            return False
+        try:
+            return bool(self.client.sismember(self.get_crawled_set_key(store, country_code), sku))
+        except Exception as e:
+            logger.warning("Redis is_crawled error: %s", e)
+            return False
+
+    def reset_discovered_set(self, store: str, country_code: str) -> bool:
+        if not self.client:
+            return False
+        try:
+            self.client.delete(self.get_discovered_set_key(store, country_code))
+            return True
+        except Exception as e:
+            logger.warning("Redis reset_discovered_set error: %s", e)
+            return False
+
+    def reset_crawled_set(self, store: str, country_code: str) -> bool:
+        if not self.client:
+            return False
+        try:
+            self.client.delete(self.get_crawled_set_key(store, country_code))
+            return True
+        except Exception as e:
+            logger.warning("Redis reset_crawled_set error: %s", e)
+            return False
+
+    # --- Daemon Control Plane ---
+
+    def get_start_url_key(self, store: str) -> str:
+        return f"{self.key_prefix}:{store.lower()}:start_url"
+
+    def pop_start_job(self, store: str) -> Optional[Dict[str, Any]]:
+        if not self.client:
+            return None
+        try:
+            raw = self.client.lpop(self.get_start_url_key(store))
+        except Exception as e:
+            logger.warning("Redis pop_start_job error: %s", e)
+            return None
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            countries = [c.strip().lower() for c in text.split(",") if c.strip()]
+            if countries:
+                return {"countries": countries}
+            logger.warning("Invalid start_url job payload: %r", raw)
+            return None
+
+        if isinstance(parsed, list):
+            countries = [str(c).strip().lower() for c in parsed if str(c).strip()]
+            return {"countries": countries} if countries else None
+        if isinstance(parsed, dict):
+            job = dict(parsed)
+            if "countries" in job and isinstance(job["countries"], str):
+                job["countries"] = [c.strip().lower() for c in job["countries"].split(",") if c.strip()]
+            elif "countries" in job and isinstance(job["countries"], list):
+                job["countries"] = [str(c).strip().lower() for c in job["countries"] if str(c).strip()]
+            return job
+        if isinstance(parsed, str):
+            countries = [c.strip().lower() for c in parsed.split(",") if c.strip()]
+            return {"countries": countries} if countries else None
+
+        logger.warning("Unsupported start_url job payload type %s: %r", type(parsed).__name__, raw)
+        return None
+
     # --- Phase 2: Ingestion Queue to .NET Backend ---
 
     def push_to_ingestion_queue(

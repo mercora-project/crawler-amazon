@@ -15,11 +15,12 @@ from amazon.parsers import (
     parse_pdp_page,
     parse_twister_ajax_response,
 )
+from amazon.services.contracts import get_store_id
 from amazon.services.redis_service import RedisService
 
 logger = logging.getLogger("AmazonProductSpider")
 
-REDIS_BATCH_SIZE = 16
+REDIS_BATCH_SIZE = 4
 MAX_TWISTER_ASINS = 50
 
 
@@ -43,10 +44,12 @@ class ProductSpider(scrapy.Spider):
         urls: Optional[str] = None,
         limit: Optional[str] = None,
         max_items: Optional[str] = None,
+        idle_timeout: Optional[str] = None,
         discover_variants: Optional[str] = None,
         include_styles: Optional[str] = None,
         save_to_redis: Optional[str] = None,
         push_to_backend_queue: Optional[str] = None,
+        daemon: Optional[str] = None,
         *args,
         **kwargs,
     ):
@@ -73,14 +76,23 @@ class ProductSpider(scrapy.Spider):
 
         effective_limit = limit if limit is not None else max_items
         self.max_items = int(effective_limit) if effective_limit is not None else None
+        self._idle_timeout_arg = float(idle_timeout) if idle_timeout is not None else None
         self._discover_variants_arg = _parse_bool(discover_variants)
         self.include_styles = bool(_parse_bool(include_styles))
         self.save_to_redis = _parse_bool(save_to_redis)
         self.push_to_backend_queue = _parse_bool(push_to_backend_queue)
+        self._daemon_arg = _parse_bool(daemon)
 
         self.direct_mode = bool(self.asins_list or self.urls_list)
         self.discover_variants = True
-        self.idle_timeout = 30.0
+        self.idle_timeout = 0.0
+        self.daemon_mode = False
+        self.daemon_max_runtime = 172800.0
+        self.daemon_poll_interval = 2.0
+        self.seen_reset_idle_seconds = 180.0
+        self.started_at = time.monotonic()
+        self.seen_reset_done = False
+
         self.redis_host = "localhost"
         self.redis_port = 6379
         self.redis_db = 0
@@ -93,13 +105,14 @@ class ProductSpider(scrapy.Spider):
             "name": "United Arab Emirates",
             "domain": "www.amazon.ae",
             "currency": "AED",
-            "store_id": "11111111-1111-1111-1111-111111111111",
+            "store_id": get_store_id("amazon", "ae"),
         }
 
         self.redis_service: Optional[RedisService] = None
         self.streaming_redis = False
         self.scheduled_count = 0
         self.seen_asins: set[str] = set()
+        self.seen_keys: set[tuple[str, str]] = set()
         self.idle_since: Optional[float] = None
 
     @classmethod
@@ -115,7 +128,20 @@ class ProductSpider(scrapy.Spider):
             if self._discover_variants_arg is not None
             else settings.getbool("DISCOVER_VARIANT_ASINS", True)
         )
-        self.idle_timeout = settings.getfloat("QUEUE_IDLE_TIMEOUT", 30.0)
+        self.idle_timeout = (
+            self._idle_timeout_arg
+            if self._idle_timeout_arg is not None
+            else settings.getfloat("QUEUE_IDLE_TIMEOUT", 0.0)
+        )
+        self.daemon_max_runtime = settings.getfloat("DAEMON_MAX_RUNTIME_SECONDS", 172800.0)
+        self.daemon_poll_interval = settings.getfloat("DAEMON_POLL_INTERVAL_SECONDS", 2.0)
+        self.seen_reset_idle_seconds = settings.getfloat("SEEN_RESET_IDLE_SECONDS", 180.0)
+
+        if self._daemon_arg is not None:
+            self.daemon_mode = bool(self._daemon_arg) and (not self.direct_mode)
+        else:
+            self.daemon_mode = (not self.direct_mode) and (self.max_items is None)
+
         self.redis_host = settings.get("REDIS_HOST", "localhost")
         self.redis_port = settings.getint("REDIS_PORT", 6379)
         self.redis_db = settings.getint("REDIS_DB", 0)
@@ -212,15 +238,28 @@ class ProductSpider(scrapy.Spider):
 
         batch_limit = min(REDIS_BATCH_SIZE, remaining)
         targets: List[Dict[str, Any]] = []
+        max_pops = batch_limit * 4
+        pops = 0
         for c_code in self.target_countries:
-            if len(targets) >= batch_limit:
-                break
-            popped = svc.pop_crawl_targets("amazon", c_code, batch_size=batch_limit - len(targets))
-            for item in popped:
-                sku = (item.get("sku") or "").strip().upper()
-                if sku:
-                    self.seen_asins.add(sku)
-                targets.append(item)
+            while len(targets) < batch_limit and pops < max_pops:
+                popped = svc.pop_crawl_targets("amazon", c_code, batch_size=batch_limit - len(targets))
+                if not popped:
+                    break
+                pops += len(popped)
+                for item in popped:
+                    sku = (item.get("sku") or "").strip().upper()
+                    item_country = (item.get("country_code") or c_code).strip().lower()
+                    if sku and (
+                        sku in self.seen_asins
+                        or (item_country, sku) in self.seen_keys
+                        or svc.is_crawled("amazon", item_country, sku)
+                    ):
+                        self.logger.debug("Skipping already-crawled sibling %s (%s)", sku, item_country)
+                        continue
+                    if sku:
+                        self.seen_asins.add(sku)
+                        self.seen_keys.add((item_country, sku))
+                    targets.append(item)
         return targets
 
     async def start(self):
@@ -248,7 +287,7 @@ class ProductSpider(scrapy.Spider):
                 self.scheduled_count += 1
                 yield req
 
-    def spider_idle(self, spider):
+    def spider_idle(self, spider=None):
         if not self.streaming_redis:
             return
         if self.max_items is not None and self.scheduled_count >= self.max_items:
@@ -257,6 +296,7 @@ class ProductSpider(scrapy.Spider):
         batch = self._pop_redis_batch()
         if batch:
             self.idle_since = None
+            self.seen_reset_done = False
             for target in batch:
                 req = self._make_pdp_request(target)
                 if req:
@@ -266,12 +306,45 @@ class ProductSpider(scrapy.Spider):
 
         if self.idle_since is None:
             self.idle_since = time.monotonic()
-            self.logger.info("Redis queue empty; waiting up to %.1fs for new items...", self.idle_timeout)
+            if self.daemon_mode:
+                self.logger.info(
+                    "Redis queue empty; daemon idling (poll=%.1fs, seen_reset=%.0fs, max_runtime=%.0fs)...",
+                    self.daemon_poll_interval,
+                    self.seen_reset_idle_seconds,
+                    self.daemon_max_runtime,
+                )
+            elif self._idle_timeout_arg is not None and self._idle_timeout_arg > 0:
+                self.logger.info("Redis queue empty; waiting up to %.1fs for new items...", self.idle_timeout)
 
-        if (time.monotonic() - self.idle_since) < self.idle_timeout:
-            raise DontCloseSpider
+        if not self.daemon_mode:
+            if self._idle_timeout_arg is not None and self._idle_timeout_arg > 0:
+                if (time.monotonic() - self.idle_since) < self.idle_timeout:
+                    if self.daemon_poll_interval > 0:
+                        time.sleep(min(self.daemon_poll_interval, self.idle_timeout))
+                    raise DontCloseSpider
+            self.logger.info("Queue empty; closing ProductSpider.")
+            return
 
-        self.logger.info("Idle timeout (%.1fs) reached. Closing ProductSpider.", self.idle_timeout)
+        if not self.seen_reset_done and (time.monotonic() - self.idle_since) >= self.seen_reset_idle_seconds:
+            self.seen_asins.clear()
+            self.seen_keys.clear()
+            svc = self._get_redis_service()
+            if svc:
+                for c_code in self.target_countries:
+                    svc.reset_crawled_set("amazon", c_code)
+            self.seen_reset_done = True
+            self.logger.info(
+                "Idle for %ds; reset seen/crawled memory in Redis and RAM.",
+                int(self.seen_reset_idle_seconds),
+            )
+
+        if (time.monotonic() - self.started_at) >= self.daemon_max_runtime:
+            self.logger.info("Daemon max runtime (48h) reached. Exiting cleanly.")
+            return
+
+        if self.daemon_poll_interval > 0:
+            time.sleep(self.daemon_poll_interval)
+        raise DontCloseSpider
 
     @staticmethod
     def _build_product_item(parsed: Dict[str, Any]) -> ProductDetailItem:

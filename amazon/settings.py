@@ -1,5 +1,6 @@
 import os
 from dotenv import load_dotenv
+from amazon.services.contracts import get_store_id
 
 load_dotenv()
 
@@ -53,12 +54,15 @@ REDIS_KEY_PREFIX = "mercora"
 BACKEND_QUEUE_KEY = "mercora:scraped_listings_queue"
 
 DEFAULT_COUNTRIES = ["ae"]
-MAX_PAGES_PER_CATEGORY = 20
+MAX_PAGES_PER_CATEGORY = 2000
 MAX_CONSECUTIVE_EMPTY_PAGES = 2
 CRAWL_SUBCATEGORIES = True
-MAX_SUBCATEGORY_DEPTH = 2
+MAX_SUBCATEGORY_DEPTH = 5
 DISCOVER_VARIANT_ASINS = True
-QUEUE_IDLE_TIMEOUT = 30.0
+QUEUE_IDLE_TIMEOUT = 0.0
+DAEMON_MAX_RUNTIME_SECONDS = int(os.getenv("DAEMON_MAX_RUNTIME_SECONDS", "172800"))
+DAEMON_POLL_INTERVAL_SECONDS = float(os.getenv("DAEMON_POLL_INTERVAL_SECONDS", "2.0"))
+SEEN_RESET_IDLE_SECONDS = int(os.getenv("SEEN_RESET_IDLE_SECONDS", "180"))
 
 COUNTRIES = {
     "ae": {
@@ -67,7 +71,7 @@ COUNTRIES = {
         "prefix": "ae-en",
         "domain": "www.amazon.ae",
         "currency": "AED",
-        "store_id": "11111111-1111-1111-1111-111111111111",
+        "store_id": get_store_id("amazon", "ae"),
     },
 }
 
@@ -87,3 +91,4 @@ CATEGORIES = {
 
 LOG_LEVEL = "INFO"
 FEED_EXPORT_ENCODING = "utf-8"
+MAX_IDLE_TIME_BEFORE_CLOSE = 3600 * 30

@@ -1,3 +1,4 @@
+import copy
 from dataclasses import asdict, is_dataclass
 import json
 import logging
@@ -134,26 +135,96 @@ class RedisIngestionPipeline:
             except Exception:
                 base_envelope = {}
 
+            parent_dims = base_envelope.get("variant_dimensions") or {}
+            base_title = data.get("title") or ""
+            base_title_lower = base_title.lower()
+
+            _parent_id_keys = {
+                "part number",
+                "mpn",
+                "manufacturer reference",
+                "model number",
+                "item model number",
+                "ean",
+                "upc",
+                "gtin",
+                "barcode",
+            }
+            _pack_weight_keys = {
+                "item weight",
+                "unit count",
+                "number of pieces",
+                "number of items",
+                "item package weight",
+                "item dimensions",
+                "product dimensions",
+                "total eaches",
+            }
+            _dim_spec_keys = {"size", "color", "flavor", "style", "scent", "configuration"}
+
             for var in variants:
                 var_sku = var.get("sku")
                 if not var_sku or var_sku == sku:
                     continue
-                var_envelope = dict(base_envelope)
+                var_envelope = copy.deepcopy(base_envelope)
                 var_envelope.pop("variants", None)
-                var_envelope["variant_dimensions"] = var.get("dimensions") or {}
+                var_envelope["price_source"] = "twister_ajax"
+
+                var_dims = var.get("dimensions") or {}
+                var_envelope["variant_dimensions"] = var_dims
                 var_envelope["discount_percent"] = var.get("discount_percent")
+                var_envelope["mpn"] = None
+                var_envelope["gtin"] = None
+                var_envelope["ean_or_upc"] = None
+                var_envelope["model_number"] = None
+
+                diff_dims = {
+                    k: v
+                    for k, v in var_dims.items()
+                    if v and str(v).strip().lower() != str(parent_dims.get(k) or "").strip().lower()
+                }
+                size_or_config_differs = "size" in diff_dims or "configuration" in diff_dims
+
+                var_specs = var_envelope.get("specs")
+                if isinstance(var_specs, dict):
+                    keys_to_delete = []
+                    asin_key = None
+                    for sk in list(var_specs.keys()):
+                        sk_lower = sk.strip().lower()
+                        if sk_lower == "asin":
+                            asin_key = sk
+                        elif sk_lower in _parent_id_keys:
+                            keys_to_delete.append(sk)
+                        elif size_or_config_differs and sk_lower in _pack_weight_keys:
+                            keys_to_delete.append(sk)
+                    for dk in keys_to_delete:
+                        var_specs.pop(dk, None)
+                    if asin_key is not None:
+                        var_specs[asin_key] = var_sku
+                    for dim_key in _dim_spec_keys:
+                        dim_val = var_dims.get(dim_key)
+                        if dim_val:
+                            matched_key = next((sk for sk in var_specs if sk.strip().lower() == dim_key), None)
+                            var_specs[matched_key or dim_key.capitalize()] = dim_val
+
+                diff_vals = [
+                    str(v).strip()
+                    for v in diff_dims.values()
+                    if str(v).strip() and str(v).strip().lower() not in base_title_lower
+                ]
+                var_title = f"{base_title} ({', '.join(diff_vals)})" if diff_vals else base_title
 
                 var_record = ScrapedListingRecord(
                     StoreId=store_id,
                     StoreSku=var_sku,
                     Url=canonicalize_url(var.get("url") or ""),
-                    RawTitle=data.get("title") or "",
+                    RawTitle=var_title,
                     RawBrand=data.get("brand"),
                     CurrentPrice=var.get("current_price"),
                     OriginalPrice=var.get("original_price"),
                     InStock=bool(var.get("in_stock", False)),
-                    SellerName=data.get("seller_name"),
-                    IsPrimeOrExpress=bool(data.get("express_delivery", False)),
+                    SellerName=None,
+                    IsPrimeOrExpress=False,
                     RawAttributesJson=json.dumps(var_envelope, ensure_ascii=False),
                     CrawledAt=crawled_at,
                     Currency=currency,

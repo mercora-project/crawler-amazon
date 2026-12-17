@@ -1,6 +1,9 @@
 import logging
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 import scrapy
+from scrapy import signals
+from scrapy.exceptions import DontCloseSpider
 
 from amazon.items import DiscoveredUrlItem
 from amazon.parsers import (
@@ -10,6 +13,7 @@ from amazon.parsers import (
     parse_search_next_page,
     parse_search_results_page,
 )
+from amazon.services.redis_service import RedisService
 
 logger = logging.getLogger("AmazonCategoryUrlSpider")
 
@@ -35,6 +39,7 @@ class CategoryUrlSpider(scrapy.Spider):
         max_depth: Optional[str] = None,
         sorts: Optional[str] = None,
         save_to_redis: Optional[str] = None,
+        daemon: Optional[str] = None,
         *args,
         **kwargs,
     ):
@@ -50,12 +55,27 @@ class CategoryUrlSpider(scrapy.Spider):
             [s.strip() for s in sorts.split(",") if s.strip()] if sorts else [None]
         )
         self.save_to_redis = _parse_bool(save_to_redis)
+        self._daemon_arg = _parse_bool(daemon)
 
         self.max_pages = 20
+        self._default_max_pages = 20
         self.max_consecutive_empty_pages = 2
         self.crawl_subcategories = True
         self.max_depth = 2
+        self.daemon_mode = False
+        self.daemon_max_runtime = 172800.0
+        self.daemon_poll_interval = 2.0
+        self.started_at = time.monotonic()
+        self.active_job_countries: List[str] = []
 
+        self.redis_host = "localhost"
+        self.redis_port = 6379
+        self.redis_db = 0
+        self.redis_key_prefix = "mercora"
+        self.redis_service: Optional[RedisService] = None
+
+        self.countries_map: Dict[str, Dict[str, Any]] = {}
+        self.categories_map: Dict[str, Dict[str, Any]] = {}
         self.target_countries: List[Dict[str, Any]] = []
         self.target_categories: List[Dict[str, Any]] = []
         self.discovered_keys = set()
@@ -66,13 +86,15 @@ class CategoryUrlSpider(scrapy.Spider):
     def from_crawler(cls, crawler, *args, **kwargs):
         spider = super().from_crawler(crawler, *args, **kwargs)
         spider._init_from_settings(crawler.settings)
+        crawler.signals.connect(spider.spider_idle, signal=signals.spider_idle)
         return spider
 
     def _init_from_settings(self, settings) -> None:
+        self._default_max_pages = settings.getint("MAX_PAGES_PER_CATEGORY", 20)
         self.max_pages = (
             self._max_pages_arg
             if self._max_pages_arg is not None
-            else settings.getint("MAX_PAGES_PER_CATEGORY", 20)
+            else self._default_max_pages
         )
         self.max_consecutive_empty_pages = settings.getint("MAX_CONSECUTIVE_EMPTY_PAGES", 2)
         self.crawl_subcategories = (
@@ -85,16 +107,26 @@ class CategoryUrlSpider(scrapy.Spider):
             if self._max_depth_arg is not None
             else settings.getint("MAX_SUBCATEGORY_DEPTH", 2)
         )
+        self.daemon_max_runtime = settings.getfloat("DAEMON_MAX_RUNTIME_SECONDS", 172800.0)
+        self.daemon_poll_interval = settings.getfloat("DAEMON_POLL_INTERVAL_SECONDS", 2.0)
 
-        countries_map = settings.getdict("COUNTRIES")
-        default_codes = settings.getlist("DEFAULT_COUNTRIES") or list(countries_map.keys())
+        self.redis_host = settings.get("REDIS_HOST", "localhost")
+        self.redis_port = settings.getint("REDIS_PORT", 6379)
+        self.redis_db = settings.getint("REDIS_DB", 0)
+        prefix = settings.get("REDIS_KEY_PREFIX", "mercora")
+        self.redis_key_prefix = prefix.split(":")[0] if ":" in prefix else prefix
+
+        self.countries_map = settings.getdict("COUNTRIES")
+        self.categories_map = settings.getdict("CATEGORIES")
+
+        default_codes = settings.getlist("DEFAULT_COUNTRIES") or list(self.countries_map.keys())
         selected_codes = (
             [c.strip() for c in self._countries_arg.split(",") if c.strip()]
             if self._countries_arg
             else default_codes
         )
         self.target_countries = [
-            countries_map[code] for code in selected_codes if code in countries_map
+            self.countries_map[code] for code in selected_codes if code in self.countries_map
         ]
 
         if self._nodes_arg or self._urls_arg:
@@ -114,14 +146,31 @@ class CategoryUrlSpider(scrapy.Spider):
                     self.logger.warning("Could not extract browse node ID from URL: %s", raw_url)
             self.target_categories = direct_categories
         else:
-            categories_map = settings.getdict("CATEGORIES")
             if self._categories_arg:
                 selected_cats = [c.strip() for c in self._categories_arg.split(",") if c.strip()]
                 self.target_categories = [
-                    categories_map[cid] for cid in selected_cats if cid in categories_map
+                    self.categories_map[cid] for cid in selected_cats if cid in self.categories_map
                 ]
             else:
-                self.target_categories = list(categories_map.values())
+                self.target_categories = list(self.categories_map.values())
+
+        has_cli_targets = bool(
+            self._countries_arg or self._categories_arg or self._nodes_arg or self._urls_arg
+        )
+        if self.save_to_redis is not False and (self._daemon_arg is True or not has_cli_targets):
+            svc = RedisService(
+                host=self.redis_host,
+                port=self.redis_port,
+                db=self.redis_db,
+                key_prefix=self.redis_key_prefix,
+            )
+            if svc.is_connected():
+                self.redis_service = svc
+
+        if self._daemon_arg is not None:
+            self.daemon_mode = bool(self._daemon_arg)
+        else:
+            self.daemon_mode = (not has_cli_targets) and (self.redis_service is not None)
 
     def _make_search_request(
         self,
@@ -158,17 +207,33 @@ class CategoryUrlSpider(scrapy.Spider):
             meta=meta,
         )
 
-    async def start(self):
-        self.logger.info(
-            "CategoryUrlSpider started | Countries: %s | Categories: %s | MaxPages: %d",
-            [c["code"] for c in self.target_countries],
-            [c["id"] for c in self.target_categories],
-            self.max_pages,
-        )
+    def _resolve_job(
+        self, job: Dict[str, Any]
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[int]]:
+        raw_countries = job.get("countries")
+        if raw_countries:
+            countries = [self.countries_map[c] for c in raw_countries if c in self.countries_map]
+        else:
+            countries = list(self.target_countries)
 
-        for country in self.target_countries:
+        raw_cats = job.get("categories")
+        if raw_cats:
+            categories = [self.categories_map[cid] for cid in raw_cats if cid in self.categories_map]
+        else:
+            categories = list(self.target_categories)
+
+        job_max_pages = int(job["max_pages"]) if job.get("max_pages") is not None else None
+        return countries, categories, job_max_pages
+
+    def _build_job_requests(
+        self,
+        countries: List[Dict[str, Any]],
+        categories: List[Dict[str, Any]],
+    ) -> List[scrapy.Request]:
+        requests: List[scrapy.Request] = []
+        for country in countries:
             c_code = country["code"]
-            for cat in self.target_categories:
+            for cat in categories:
                 node_id = str(cat.get("node_id") or "").strip()
                 if not node_id:
                     continue
@@ -177,15 +242,92 @@ class CategoryUrlSpider(scrapy.Spider):
                     if visit_key in self.visited_nodes:
                         continue
                     self.visited_nodes.add(visit_key)
-                    yield self._make_search_request(
-                        country=country,
-                        category=cat,
-                        node_id=node_id,
-                        page=1,
-                        depth=0,
-                        ancestors=set(),
-                        sort=sort,
+                    requests.append(
+                        self._make_search_request(
+                            country=country,
+                            category=cat,
+                            node_id=node_id,
+                            page=1,
+                            depth=0,
+                            ancestors=set(),
+                            sort=sort,
+                        )
                     )
+        return requests
+
+    async def start(self):
+        if not self.daemon_mode:
+            self.logger.info(
+                "CategoryUrlSpider started | Countries: %s | Categories: %s | MaxPages: %d",
+                [c["code"] for c in self.target_countries],
+                [c["id"] for c in self.target_categories],
+                self.max_pages,
+            )
+            for req in self._build_job_requests(self.target_countries, self.target_categories):
+                yield req
+            return
+
+        job = self.redis_service.pop_start_job("amazon") if self.redis_service else None
+        if job:
+            countries, categories, job_max_pages = self._resolve_job(job)
+            if countries and categories:
+                if job_max_pages is not None:
+                    self.max_pages = job_max_pages
+                self.active_job_countries = [c["code"] for c in countries]
+                self.logger.info(
+                    "Daemon picked up start job | Countries: %s | Categories: %s",
+                    self.active_job_countries,
+                    [c["id"] for c in categories],
+                )
+                for req in self._build_job_requests(countries, categories):
+                    yield req
+                return
+
+        start_key = self.redis_service.get_start_url_key("amazon") if self.redis_service else "mercora:amazon:start_url"
+        self.logger.info("Daemon waiting on %s...", start_key)
+
+    def spider_idle(self, spider=None):
+        if not self.daemon_mode:
+            return
+
+        if self.active_job_countries:
+            self.logger.info(
+                "Daemon job finished | Countries: %s | Total discovered: %d",
+                self.active_job_countries,
+                self.total_discovered,
+            )
+            self.visited_nodes.clear()
+            self.discovered_keys.clear()
+            self.total_discovered = 0
+            self.max_pages = self._max_pages_arg if self._max_pages_arg is not None else self._default_max_pages
+            if self.redis_service:
+                for c_code in self.active_job_countries:
+                    self.redis_service.reset_discovered_set("amazon", c_code)
+            self.active_job_countries = []
+
+        if (time.monotonic() - self.started_at) >= self.daemon_max_runtime:
+            self.logger.info("Daemon max runtime (48h) reached. Exiting cleanly.")
+            return
+
+        job = self.redis_service.pop_start_job("amazon") if self.redis_service else None
+        if job:
+            countries, categories, job_max_pages = self._resolve_job(job)
+            if countries and categories:
+                if job_max_pages is not None:
+                    self.max_pages = job_max_pages
+                self.active_job_countries = [c["code"] for c in countries]
+                self.logger.info(
+                    "Daemon starting job | Countries: %s | Categories: %s",
+                    self.active_job_countries,
+                    [c["id"] for c in categories],
+                )
+                for req in self._build_job_requests(countries, categories):
+                    self.crawler.engine.crawl(req)
+                raise DontCloseSpider
+
+        if self.daemon_poll_interval > 0:
+            time.sleep(self.daemon_poll_interval)
+        raise DontCloseSpider
 
     def parse_search_page(self, response):
         country = response.meta["country"]

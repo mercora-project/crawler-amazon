@@ -564,7 +564,7 @@ def parse_pdp_page(
     variant_dimensions = _extract_variant_dimensions(sel, title, specs_dict)
     parent_asin = _extract_parent_asin(sel, html or "", asin)
 
-    model_number = extract_model_and_mpn(title, specs_dict)
+    model_number = extract_model_and_mpn(title, specs_dict, brand=brand)
     mpn = None
     gtin = None
     for k, v in specs_dict.items():
@@ -590,9 +590,11 @@ def parse_pdp_page(
         "model_number": model_number,
         "mpn": mpn,
         "gtin": gtin,
+        "ean_or_upc": gtin,
         "model_name": specs_dict.get("Model Name"),
         "condition": specs_dict.get("Item Condition") or "New",
         "discount_percent": discount_percent,
+        "price_source": "pdp",
         "variant_dimensions": variant_dimensions,
         "images": images,
         "feature_bullets": feature_bullets,

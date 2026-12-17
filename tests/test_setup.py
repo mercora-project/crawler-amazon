@@ -2,7 +2,7 @@ from scrapy.utils.project import get_project_settings
 
 from amazon.items import DiscoveredUrlItem, ProductDetailItem
 from amazon.middlewares import is_amazon_captcha_response
-from amazon.services.contracts import ProductDetail, ScrapedListingRecord
+from amazon.services.contracts import ProductDetail, ScrapedListingRecord, get_store_id
 from amazon.services.redis_service import RedisService
 
 
@@ -19,12 +19,24 @@ def test_settings_load_cleanly(monkeypatch):
     assert settings.getfloat("DOWNLOAD_DELAY") == 1.5
     assert settings.get("BACKEND_QUEUE_KEY") == "mercora:scraped_listings_queue"
     assert "ae" in settings.getdict("COUNTRIES")
+    assert settings.getdict("COUNTRIES")["ae"]["store_id"] == get_store_id("amazon", "ae")
     categories = settings.getdict("CATEGORIES")
     assert "health_personal_care" in categories
     assert "diet_nutrition" in categories
 
 
+def test_get_store_id_deterministic_and_env_override(monkeypatch):
+    monkeypatch.delenv("MERCORA_STORE_ID_AMAZON_AE", raising=False)
+    expected = "bd9ab965-f0e6-523c-8933-c0bc07eecd8d"
+    assert get_store_id("amazon", "ae") == expected
+    assert get_store_id(" Amazon ", " AE ") == expected
+
+    monkeypatch.setenv("MERCORA_STORE_ID_AMAZON_AE", "custom-store-uuid-123")
+    assert get_store_id("amazon", "ae") == "custom-store-uuid-123"
+
+
 def test_items_and_scraped_listing_record_contract():
+    store_id = get_store_id("amazon", "ae")
     discovered = DiscoveredUrlItem(
         sku="B0DGHMNQ5Z",
         url="https://www.amazon.ae/dp/B0DGHMNQ5Z/",
@@ -36,7 +48,7 @@ def test_items_and_scraped_listing_record_contract():
         category_name="Electronics",
         country_code="ae",
         currency="AED",
-        store_id="11111111-1111-1111-1111-111111111111",
+        store_id=store_id,
     )
     assert discovered.sku == "B0DGHMNQ5Z"
     assert discovered.currency == "AED"
@@ -54,7 +66,7 @@ def test_items_and_scraped_listing_record_contract():
         seller_name="Amazon.ae",
         express_delivery=True,
         specifications={"Storage": "256 GB"},
-        store_id="11111111-1111-1111-1111-111111111111",
+        store_id=store_id,
     )
     assert item.sku == "B0DGHMNQ5Z"
 
@@ -89,7 +101,7 @@ def test_items_and_scraped_listing_record_contract():
         "CrawledAt",
         "Currency",
     ]
-    assert record["StoreId"] == "11111111-1111-1111-1111-111111111111"
+    assert record["StoreId"] == store_id
     assert record["CurrentPrice"] == 4699.0
     assert record["OriginalPrice"] == 5099.0
     assert record["IsPrimeOrExpress"] is True
@@ -118,3 +130,15 @@ def test_normalize_specs_cellular_5g_not_grams():
 
     normalized = normalize_specs({"Cellular Technology": "5.5G", "Item Weight": "698g"})
     assert normalized == {"Cellular Technology": "5.5G", "Item Weight": "698 g"}
+
+
+def test_extract_model_and_mpn_rejects_brand_and_digitless_candidates():
+    from amazon.services.tools import extract_model_and_mpn
+
+    specs = {
+        "Item Model Number": "Nature Valley",
+        "Model Name": "Generic",
+        "Part Number": "47009991014",
+    }
+    assert extract_model_and_mpn("Nature Valley Oats & Honey Granola Bars", specs, brand="Nature Valley") == "47009991014"
+    assert extract_model_and_mpn("Some Product", {"Model Number": "Unknown"}, brand="Some") is None

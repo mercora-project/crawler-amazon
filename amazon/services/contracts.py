@@ -1,7 +1,21 @@
 import json
+import os
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+MERCORA_STORE_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_DNS, "mercora.io")
+
+
+def get_store_id(store_name: str, country_code: str) -> str:
+    store = store_name.strip().lower()
+    country = country_code.strip().lower()
+    env_key = f"MERCORA_STORE_ID_{store.upper()}_{country.upper()}"
+    override = os.getenv(env_key, "").strip()
+    if override:
+        return override
+    return str(uuid.uuid5(MERCORA_STORE_NAMESPACE, f"{store}:{country}"))
 
 
 def iso_utc_now() -> str:
@@ -93,15 +107,17 @@ class ScrapedListingRecord:
     def from_product_detail(
         cls,
         detail: ProductDetail,
-        default_store_id: str = "11111111-1111-1111-1111-111111111111",
+        default_store_id: Optional[str] = None,
     ) -> "ScrapedListingRecord":
         raw_attrs = detail.raw_attributes_json
         if not raw_attrs:
             specs = detail.specifications or {}
             raw_attrs = json.dumps(specs, ensure_ascii=False)
 
+        resolved_default = default_store_id or get_store_id("amazon", detail.country_code or "ae")
+
         return cls(
-            StoreId=detail.store_id or default_store_id,
+            StoreId=detail.store_id or resolved_default,
             StoreSku=detail.sku,
             Url=detail.url,
             RawTitle=detail.title,

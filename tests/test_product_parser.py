@@ -95,6 +95,8 @@ def test_parse_pdp_noon_parity_fields_and_raw_attributes():
         "Up to 30 hours battery life",
     ]
     assert attrs["variant_dimensions"]["regional_spec"] == "UAE_TDRA"
+    assert attrs["price_source"] == "pdp"
+    assert "ean_or_upc" in attrs
 
 
 def test_parse_pdp_oos_ignores_carousel_in_stock():
@@ -574,4 +576,186 @@ def test_variant_urls_are_canonicalized():
     variants = build_variants_payload(parsed, ctx, domain="www.amazon.ae")
     assert variants[0]["url"] == "https://www.amazon.ae/dp/B0VARURL01/"
     assert variants[1]["url"] == "https://www.amazon.ae/dp/B0VARURL02/"
+
+
+def test_product_spider_idle_forever_when_timeout_zero(monkeypatch):
+    import pytest
+    from scrapy.exceptions import DontCloseSpider
+
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "amazon.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="ae")
+    assert spider.idle_timeout == 0.0
+
+    spider.streaming_redis = True
+    spider.daemon_poll_interval = 0.0
+    spider._pop_redis_batch = lambda: []
+    with pytest.raises(DontCloseSpider):
+        spider.spider_idle(spider)
+
+
+def test_product_spider_daemon_skips_crawled_resets_after_180s_and_exits_at_48h(monkeypatch):
+    import pytest
+    import time
+    from unittest.mock import MagicMock
+    from scrapy.crawler import Crawler
+    from scrapy.exceptions import DontCloseSpider
+    from scrapy.utils.project import get_project_settings
+
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "amazon.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="ae", daemon="true")
+    spider.daemon_poll_interval = 0.0
+    spider.streaming_redis = True
+    crawler.engine = MagicMock()
+
+    mock_svc = MagicMock()
+    spider.redis_service = mock_svc
+    mock_svc.pop_crawl_targets.side_effect = [
+        [
+            {"sku": "B0CRAWLED1", "country_code": "ae"},
+            {"sku": "B0FRESHSKU", "country_code": "ae"},
+        ],
+        [],
+        [],
+        [],
+        [],
+    ]
+    mock_svc.is_crawled.side_effect = lambda store, c, sku: sku == "B0CRAWLED1"
+
+    batch = spider._pop_redis_batch()
+    assert [t["sku"] for t in batch] == ["B0FRESHSKU"]
+
+    # First idle call sets idle_since; after >= 180s, resets seen memory + Redis crawled_skus once
+    spider.idle_since = time.monotonic() - 181.0
+    with pytest.raises(DontCloseSpider):
+        spider.spider_idle(spider)
+
+    mock_svc.reset_crawled_set.assert_called_once_with("amazon", "ae")
+    assert spider.seen_asins == set()
+    assert spider.seen_reset_done is True
+
+    # Subsequent idle in same stretch does not reset again
+    with pytest.raises(DontCloseSpider):
+        spider.spider_idle(spider)
+    assert mock_svc.reset_crawled_set.call_count == 1
+
+    # Exceeding 48h max runtime exits cleanly without raising DontCloseSpider
+    spider.started_at = time.monotonic() - spider.daemon_max_runtime - 1.0
+    spider.spider_idle(spider)
+
+
+def test_redis_pipeline_twister_fanout_sanitization():
+    from unittest.mock import MagicMock
+    from amazon.items import ProductDetailItem
+    from amazon.pipelines import RedisIngestionPipeline
+    from amazon.services.contracts import get_store_id
+
+    mock_svc = MagicMock()
+    mock_client = MagicMock()
+    mock_svc.client = mock_client
+    mock_svc.get_discovered_set_key.return_value = "mercora:amazon:ae:discovered_skus"
+
+    pipeline = RedisIngestionPipeline(save_to_redis=True, push_to_backend_queue=True)
+    pipeline.redis_service = mock_svc
+
+    parent_specs = {
+        "Asin": "B0PARENT99",
+        "Size": "6 Count",
+        "Color": "Honey",
+        "Part Number": "47009991014",
+        "EAN": "0016000275287",
+        "Item Weight": "252 g",
+        "Unit Count": "6 Count",
+        "Brand": "Nature Valley",
+    }
+    envelope = json.dumps({
+        "family_id": "B0FAMILY99",
+        "discount_percent": 15.0,
+        "price_source": "pdp",
+        "mpn": "47009991014",
+        "gtin": "0016000275287",
+        "ean_or_upc": "0016000275287",
+        "model_number": "47009991014",
+        "variant_dimensions": {"size": "6 Count", "color": "Honey"},
+        "specs": parent_specs,
+        "variants": [],
+    })
+    item = ProductDetailItem(
+        sku="B0PARENT99",
+        url="https://www.amazon.ae/dp/B0PARENT99/",
+        title="Nature Valley Oats & Honey Granola Bars",
+        brand="Nature Valley",
+        current_price=17.0,
+        original_price=20.0,
+        currency="AED",
+        country_code="ae",
+        in_stock=True,
+        seller_name="Amazon.ae",
+        express_delivery=True,
+        specifications=parent_specs,
+        store_id=get_store_id("amazon", "ae"),
+        raw_attributes_json=envelope,
+        scraped_at_utc="2026-12-17T00:00:00+00:00",
+        variants=[
+            {
+                "sku": "B0PARENT99",
+                "url": "https://www.amazon.ae/dp/B0PARENT99/",
+                "current_price": 17.0,
+                "original_price": 20.0,
+                "discount_percent": 15.0,
+                "in_stock": True,
+                "dimensions": {"size": "6 Count", "color": "Honey"},
+            },
+            {
+                "sku": "B0SIBLING99",
+                "url": "https://www.amazon.ae/dp/B0SIBLING99/",
+                "current_price": 32.0,
+                "original_price": 32.0,
+                "discount_percent": 0.0,
+                "in_stock": True,
+                "dimensions": {"size": "12 Count", "color": "Honey"},
+            },
+        ],
+    )
+
+    pipeline.process_item(item)
+
+    pushed = [json.loads(c.args[0]) for c in mock_svc.push_to_ingestion_queue.call_args_list]
+    assert len(pushed) == 2
+
+    parent_rec, sibling_rec = pushed[0], pushed[1]
+    parent_attrs = json.loads(parent_rec["RawAttributesJson"])
+    sibling_attrs = json.loads(sibling_rec["RawAttributesJson"])
+
+    # Parent record must remain untouched
+    assert parent_attrs["price_source"] == "pdp"
+    assert parent_attrs["mpn"] == "47009991014"
+    assert parent_attrs["specs"]["Asin"] == "B0PARENT99"
+    assert parent_attrs["specs"]["Item Weight"] == "252 g"
+    assert parent_rec["SellerName"] == "Amazon.ae"
+    assert parent_rec["IsPrimeOrExpress"] is True
+
+    # Sibling record must be sanitized
+    assert sibling_rec["StoreSku"] == "B0SIBLING99"
+    assert sibling_rec["RawTitle"] == "Nature Valley Oats & Honey Granola Bars (12 Count)"
+    assert sibling_rec["SellerName"] is None
+    assert sibling_rec["IsPrimeOrExpress"] is False
+
+    assert sibling_attrs["price_source"] == "twister_ajax"
+    assert "variants" not in sibling_attrs
+    assert sibling_attrs["mpn"] is None
+    assert sibling_attrs["gtin"] is None
+    assert sibling_attrs["ean_or_upc"] is None
+    assert sibling_attrs["model_number"] is None
+    assert sibling_attrs["specs"]["Asin"] == "B0SIBLING99"
+    assert sibling_attrs["specs"]["Size"] == "12 Count"
+    assert "Part Number" not in sibling_attrs["specs"]
+    assert "EAN" not in sibling_attrs["specs"]
+    assert "Item Weight" not in sibling_attrs["specs"]
+    assert "Unit Count" not in sibling_attrs["specs"]
+    assert sibling_attrs["specs"]["Brand"] == "Nature Valley"
+
 

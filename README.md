@@ -45,8 +45,15 @@ uv run scrapy crawl category_urls -a nodes=12373019031 -a max_pages=5
 # Phase 2: Direct smoke test (skip Redis, export JSONL)
 uv run scrapy crawl products -a countries=ae -a asins=B0HLLBYPTX,B09TQG813W -a save_to_redis=false -O data/smoke_pdp.jsonl
 
-# Phase 2: Redis queue consumer mode (pops from mercora:amazon:ae:urls_to_crawl)
+# Phase 2: Redis queue consumer mode (one-shot with limit)
 uv run scrapy crawl products -a countries=ae -a limit=100
+
+# Always-On Daemon Mode (48h max lifecycle, polls every 2s, 180s idle seen-memory reset)
+uv run scrapy crawl category_urls
+uv run scrapy crawl products
+
+# Trigger a daemon sweep via Redis control plane:
+redis-cli RPUSH mercora:amazon:start_url '["ae","sa"]'
 ```
 
 ---
