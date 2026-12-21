@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 import scrapy
 from scrapy import signals
 from scrapy.exceptions import DontCloseSpider
+from scrapy.spidermiddlewares.httperror import HttpError
 
 from amazon.items import ProductDetailItem
 from amazon.parsers import (
@@ -313,11 +314,11 @@ class ProductSpider(scrapy.Spider):
                     self.seen_reset_idle_seconds,
                     self.daemon_max_runtime,
                 )
-            elif self._idle_timeout_arg is not None and self._idle_timeout_arg > 0:
+            elif self.idle_timeout > 0:
                 self.logger.info("Redis queue empty; waiting up to %.1fs for new items...", self.idle_timeout)
 
         if not self.daemon_mode:
-            if self._idle_timeout_arg is not None and self._idle_timeout_arg > 0:
+            if self.idle_timeout > 0:
                 if (time.monotonic() - self.idle_since) < self.idle_timeout:
                     if self.daemon_poll_interval > 0:
                         time.sleep(min(self.daemon_poll_interval, self.idle_timeout))
@@ -460,4 +461,14 @@ class ProductSpider(scrapy.Spider):
 
     def handle_request_error(self, failure):
         asin = failure.request.meta.get("asin", "UNKNOWN")
+        if failure.check(HttpError):
+            response = failure.value.response
+            self.logger.error(
+                "Request failed for ASIN %s (status=%s, url=%s): %s",
+                asin,
+                response.status,
+                response.url,
+                failure.value,
+            )
+            return
         self.logger.error("Request failed for ASIN %s: %s", asin, failure.value)

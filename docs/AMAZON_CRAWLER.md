@@ -64,7 +64,10 @@ Rather than crawling separate ~2 MB `/dp/{ASIN}` pages for every sibling variant
 | `MAX_CONSECUTIVE_EMPTY_PAGES` | `2` | Stop guard after consecutive zero-new pages |
 | `CRAWL_SUBCATEGORIES` / `MAX_SUBCATEGORY_DEPTH` | `True` / `2` | Recursive child browse-node traversal |
 | `DISCOVER_VARIANT_ASINS` | `True` | Enables single Twister AJAX call |
-| `QUEUE_IDLE_TIMEOUT` | `30.0` | Seconds to wait on empty Redis queue |
+| `QUEUE_IDLE_TIMEOUT` | `0.0` | `0` = idle indefinitely in daemon mode |
+| `DAEMON_MAX_RUNTIME_SECONDS` | `172800` | 48-hour max daemon lifecycle |
+| `DAEMON_POLL_INTERVAL_SECONDS` | `2.0` | Sleep interval between idle polls |
+| `SEEN_RESET_IDLE_SECONDS` | `180` | Idle seconds before resetting seen/crawled memory |
 
 ### Phase 1 Browse-Node Discovery (`category_urls`)
 
