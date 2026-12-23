@@ -917,9 +917,7 @@ def build_variants_payload(
             orig_price = parsed_pdp.get("original_price")
             in_stock = bool(parsed_pdp.get("in_stock", False))
         else:
-            curr_price = None
-            orig_price = None
-            in_stock = False
+            continue
 
         dims = dict(variant_labels.get(var_asin) or {})
         if is_active and pdp_dims:

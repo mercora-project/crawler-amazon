@@ -441,7 +441,7 @@ class CurlCffiDownloaderMiddleware:
             retry_reason: Optional[str] = None
             if status == 0:
                 retry_reason = "status=0"
-            elif request.method.upper() == "GET" and status == 200 and len(body_bytes.strip()) == 0:
+            elif request.method.upper() in ("GET", "POST") and status == 200 and len(body_bytes.strip()) == 0:
                 retry_reason = "empty 200 body"
             elif is_amazon_blocked(body_bytes, status, headers=raw_headers) or is_amazon_captcha_response(
                 final_url, body_bytes, status=status, headers=raw_headers

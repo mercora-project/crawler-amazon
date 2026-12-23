@@ -383,7 +383,15 @@ class ProductSpider(scrapy.Spider):
 
         parsed = parse_pdp_page(response.text, asin=asin, country=country, category=category)
 
-        if not parsed["title"] or (parsed["in_stock"] and parsed["current_price"] is None):
+        if not parsed["title"]:
+            self.logger.warning(
+                "Dropping PDP for %s (%s): missing title (possible soft-block or stub page)",
+                asin,
+                response.url,
+            )
+            return
+
+        if parsed["in_stock"] and parsed["current_price"] is None:
             self.logger.warning(
                 "Incomplete PDP for %s (%s): title=%r, current_price=%r",
                 asin,
@@ -393,8 +401,6 @@ class ProductSpider(scrapy.Spider):
             )
 
         twister_ctx = extract_twister_context(response.text, asin, include_styles=self.include_styles)
-        for var_asin in twister_ctx["all_variant_asins"]:
-            self.seen_asins.add(var_asin)
 
         if (
             self.discover_variants
@@ -425,6 +431,9 @@ class ProductSpider(scrapy.Spider):
             return
 
         variants = build_variants_payload(parsed, twister_ctx, twister_prices=None, domain=domain)
+        for v in variants:
+            if v.get("sku"):
+                self.seen_asins.add(v["sku"])
         attach_variants_to_parsed(parsed, variants)
         yield self._build_product_item(parsed)
 
@@ -436,6 +445,9 @@ class ProductSpider(scrapy.Spider):
 
         twister_prices = parse_twister_ajax_response(response.text)
         variants = build_variants_payload(parsed, twister_ctx, twister_prices, domain=domain)
+        for v in variants:
+            if v.get("sku"):
+                self.seen_asins.add(v["sku"])
         attach_variants_to_parsed(parsed, variants)
 
         in_stock_count = sum(1 for v in variants if v.get("in_stock"))
@@ -456,6 +468,9 @@ class ProductSpider(scrapy.Spider):
 
         self.logger.warning("Twister AJAX failed for %s (%s); falling back to PDP price", parsed["sku"], failure.value)
         variants = build_variants_payload(parsed, twister_ctx, twister_prices=None, domain=domain)
+        for v in variants:
+            if v.get("sku"):
+                self.seen_asins.add(v["sku"])
         attach_variants_to_parsed(parsed, variants)
         yield self._build_product_item(parsed)
 

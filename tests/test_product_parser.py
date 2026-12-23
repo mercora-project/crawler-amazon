@@ -572,8 +572,10 @@ def test_variant_urls_are_canonicalized():
     from amazon.parsers import build_variants_payload
 
     parsed = {"sku": "B0VARURL01", "current_price": 100.0, "original_price": 100.0, "in_stock": True}
-    ctx = {"all_variant_asins": ["B0VARURL01", "B0VARURL02"], "unavailable_asins": [], "variant_labels": {}}
-    variants = build_variants_payload(parsed, ctx, domain="www.amazon.ae")
+    ctx = {"all_variant_asins": ["B0VARURL01", "B0VARURL02", "B0VARURL03"], "unavailable_asins": [], "variant_labels": {}}
+    twister_prices = {"B0VARURL02": {"current_price": 120.0, "original_price": 120.0, "in_stock": True}}
+    variants = build_variants_payload(parsed, ctx, twister_prices=twister_prices, domain="www.amazon.ae")
+    assert [v["sku"] for v in variants] == ["B0VARURL01", "B0VARURL02"]
     assert variants[0]["url"] == "https://www.amazon.ae/dp/B0VARURL01/"
     assert variants[1]["url"] == "https://www.amazon.ae/dp/B0VARURL02/"
 
@@ -757,5 +759,85 @@ def test_redis_pipeline_twister_fanout_sanitization():
     assert "Item Weight" not in sibling_attrs["specs"]
     assert "Unit Count" not in sibling_attrs["specs"]
     assert sibling_attrs["specs"]["Brand"] == "Nature Valley"
+
+
+def test_parse_pdp_drops_empty_title(monkeypatch):
+    from scrapy.http import HtmlResponse
+
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "amazon.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="ae", asins="B0EMPTY0001", save_to_redis="false")
+    resp = HtmlResponse(
+        url="https://www.amazon.ae/dp/B0EMPTY0001/",
+        body=b"<html><body><div>stub page</div></body></html>",
+        request=spider._make_pdp_request({"sku": "B0EMPTY0001", "country_code": "ae"}),
+    )
+    assert list(spider.parse_pdp(resp)) == []
+
+
+def test_build_variants_skips_unpriced_non_active_unless_unavailable():
+    from amazon.parsers import build_variants_payload
+
+    parsed = {"sku": "B0ACTIVE01", "current_price": 100.0, "original_price": 100.0, "in_stock": True}
+    ctx = {
+        "all_variant_asins": ["B0ACTIVE01", "B0UNKNOWN1", "B0UNAVAIL1"],
+        "unavailable_asins": ["B0UNAVAIL1"],
+        "variant_labels": {},
+    }
+    variants = build_variants_payload(parsed, ctx, twister_prices=None, domain="www.amazon.ae")
+    assert [v["sku"] for v in variants] == ["B0ACTIVE01", "B0UNAVAIL1"]
+    assert variants[1]["in_stock"] is False
+
+
+def test_twister_error_does_not_mark_skipped_siblings_as_seen(monkeypatch):
+    from scrapy.http import Request
+    from twisted.python.failure import Failure
+
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "amazon.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="ae", asins="B0ACTIVE01", save_to_redis="false")
+
+    parsed = {
+        "sku": "B0ACTIVE01",
+        "url": "https://www.amazon.ae/dp/B0ACTIVE01/",
+        "title": "Test Product",
+        "brand": "TestBrand",
+        "model_number": None,
+        "current_price": 100.0,
+        "original_price": 100.0,
+        "currency": "AED",
+        "country_code": "ae",
+        "in_stock": True,
+        "seller_name": "Amazon.ae",
+        "express_delivery": True,
+        "rating": None,
+        "rating_count": None,
+        "images": [],
+        "specifications": {},
+        "store_id": AE_COUNTRY["store_id"],
+        "category_id": "",
+        "category_name": "",
+        "raw_attributes_json": "{}",
+        "scraped_at_utc": "2026-01-01T00:00:00+00:00",
+    }
+    twister_ctx = {
+        "all_variant_asins": ["B0ACTIVE01", "B0SKIPPED1"],
+        "available_asins": ["B0ACTIVE01", "B0SKIPPED1"],
+        "unavailable_asins": [],
+        "variant_labels": {},
+    }
+    req = Request(
+        url="https://www.amazon.ae/gp/product/ajax/twisterDimensionSlotsDefault",
+        meta={"parsed": parsed, "twister_ctx": twister_ctx, "country": AE_COUNTRY},
+    )
+    failure = Failure(RuntimeError("Timeout"), type(RuntimeError("Timeout")))
+    failure.request = req
+
+    items = list(spider.handle_twister_error(failure))
+    assert len(items) == 1
+    assert "B0ACTIVE01" in spider.seen_asins
+    assert "B0SKIPPED1" not in spider.seen_asins
 
 
