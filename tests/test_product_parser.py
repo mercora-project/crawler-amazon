@@ -841,3 +841,29 @@ def test_twister_error_does_not_mark_skipped_siblings_as_seen(monkeypatch):
     assert "B0SKIPPED1" not in spider.seen_asins
 
 
+def test_amazon_refresh_bypass_and_country_scoped_seen_keys(monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "amazon.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="all", save_to_redis="false")
+    assert "ae" in spider.target_countries
+
+    mock_svc = MagicMock()
+    spider.redis_service = mock_svc
+    spider.seen_keys = {("ae", "B0REFRESH1")}
+    mock_svc.is_crawled.return_value = True
+    mock_svc.pop_crawl_targets.side_effect = [
+        [
+            {"sku": "B0REFRESH1", "country_code": "ae"},
+            {"sku": "B0REFRESH1", "country_code": "ae", "job_type": "refresh"},
+        ],
+        [],
+    ]
+    batch = spider._pop_redis_batch()
+    assert [(b["country_code"], b["sku"], b.get("job_type")) for b in batch] == [
+        ("ae", "B0REFRESH1", "refresh"),
+    ]
+
+

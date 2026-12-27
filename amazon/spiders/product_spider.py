@@ -155,11 +155,18 @@ class ProductSpider(scrapy.Spider):
 
         countries_map = settings.getdict("COUNTRIES")
         default_codes = settings.getlist("DEFAULT_COUNTRIES") or list(countries_map.keys())
-        selected_codes = (
-            [c.strip() for c in self._countries_arg.split(",") if c.strip()]
-            if self._countries_arg
-            else default_codes
-        )
+        if self._countries_arg:
+            selected_codes: List[str] = []
+            for raw in self._countries_arg.split(","):
+                code = raw.strip().lower()
+                if code == "all":
+                    for k in countries_map:
+                        if k not in selected_codes:
+                            selected_codes.append(k)
+                elif code and code not in selected_codes:
+                    selected_codes.append(code)
+        else:
+            selected_codes = list(default_codes)
         self.target_countries = {
             code: countries_map[code] for code in selected_codes if code in countries_map
         }
@@ -250,9 +257,9 @@ class ProductSpider(scrapy.Spider):
                 for item in popped:
                     sku = (item.get("sku") or "").strip().upper()
                     item_country = (item.get("country_code") or c_code).strip().lower()
-                    if sku and (
-                        sku in self.seen_asins
-                        or (item_country, sku) in self.seen_keys
+                    is_refresh = str(item.get("job_type") or "").strip().lower() == "refresh"
+                    if sku and not is_refresh and (
+                        (item_country, sku) in self.seen_keys
                         or svc.is_crawled("amazon", item_country, sku)
                     ):
                         self.logger.debug("Skipping already-crawled sibling %s (%s)", sku, item_country)

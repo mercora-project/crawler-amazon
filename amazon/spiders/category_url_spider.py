@@ -125,11 +125,18 @@ class CategoryUrlSpider(scrapy.Spider):
         self.categories_map = settings.getdict("CATEGORIES")
 
         default_codes = settings.getlist("DEFAULT_COUNTRIES") or list(self.countries_map.keys())
-        selected_codes = (
-            [c.strip() for c in self._countries_arg.split(",") if c.strip()]
-            if self._countries_arg
-            else default_codes
-        )
+        if self._countries_arg:
+            selected_codes: List[str] = []
+            for raw in self._countries_arg.split(","):
+                code = raw.strip().lower()
+                if code == "all":
+                    for k in self.countries_map:
+                        if k not in selected_codes:
+                            selected_codes.append(k)
+                elif code and code not in selected_codes:
+                    selected_codes.append(code)
+        else:
+            selected_codes = list(default_codes)
         self.target_countries = [
             self.countries_map[code] for code in selected_codes if code in self.countries_map
         ]
