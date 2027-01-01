@@ -98,6 +98,8 @@ def is_amazon_blocked(
     headers: Optional[Dict] = None,
     content_type: Optional[str] = None,
 ) -> bool:
+    if status in (404, 410):
+        return False
     if status in ROTATE_STATUS_CODES:
         return True
 
@@ -128,6 +130,8 @@ def is_amazon_captcha_response(
 ) -> bool:
     if CAPTCHA_URL_MARKER in (url or ""):
         return True
+    if status in (404, 410):
+        return False
     if status == 200:
         ctype = _get_header_ci(headers, "content-type").lower()
         if "application/json" in ctype or "xml" in ctype:

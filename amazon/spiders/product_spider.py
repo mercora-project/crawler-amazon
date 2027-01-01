@@ -1,5 +1,7 @@
+import json
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import scrapy
 from scrapy import signals
@@ -202,10 +204,14 @@ class ProductSpider(scrapy.Spider):
                 "name": target.get("category_name", ""),
             }
 
+        is_refresh = str(target.get("job_type") or "").strip().lower() == "refresh"
         meta: Dict[str, Any] = {
             "asin": asin,
             "country": country,
             "category": category,
+            "target": target,
+            "is_refresh": is_refresh,
+            "handle_httpstatus_list": [404, 410],
         }
         if referer:
             meta["referer"] = referer
@@ -381,11 +387,62 @@ class ProductSpider(scrapy.Spider):
             variants=parsed.get("variants"),
         )
 
+    def _build_refresh_oos_item(
+        self,
+        target: Dict[str, Any],
+        country: Dict[str, Any],
+        reason: str,
+        url: Optional[str] = None,
+    ) -> ProductDetailItem:
+        raw_attrs: Dict[str, Any] = {
+            "availability_reason": reason,
+            "discount_percent": None,
+        }
+        if target.get("job_id") is not None:
+            raw_attrs["job_id"] = target.get("job_id")
+        if target.get("listing_id") is not None:
+            raw_attrs["listing_id"] = target.get("listing_id")
+        return ProductDetailItem(
+            sku=str(target.get("sku") or "").strip().upper(),
+            url=url or str(target.get("url") or ""),
+            title=str(target.get("title") or target.get("raw_title") or ""),
+            current_price=None,
+            original_price=None,
+            currency=str(country.get("currency") or "AED").upper(),
+            country_code=str(country.get("code") or "ae").lower(),
+            in_stock=False,
+            seller_name=None,
+            express_delivery=False,
+            images=[],
+            specifications={"availability_reason": reason},
+            store_id=country.get("store_id"),
+            category_id=target.get("category_id"),
+            category_name=target.get("category_name"),
+            raw_attributes_json=json.dumps(raw_attrs, ensure_ascii=False),
+            scraped_at_utc=datetime.now(timezone.utc).isoformat(),
+        )
+
     def parse_pdp(self, response):
         asin = response.meta["asin"]
         country = response.meta["country"]
         category = response.meta.get("category")
+        target = response.meta.get("target") or {"sku": asin, "url": response.url, "country_code": country.get("code", "ae")}
+        is_refresh = bool(response.meta.get("is_refresh"))
         domain = country.get("domain", "www.amazon.ae")
+
+        if response.status in (404, 410):
+            reason = f"http_{response.status}"
+            self.logger.info("PDP returned %s for %s (refresh=%s)", response.status, asin, is_refresh)
+            if is_refresh:
+                yield self._build_refresh_oos_item(target, country, reason, url=response.url)
+            return
+
+        if not extract_asin(response.url):
+            self.logger.info("PDP redirected off-product page for %s -> %s (refresh=%s)", asin, response.url, is_refresh)
+            if is_refresh:
+                yield self._build_refresh_oos_item(target, country, "soft_404_redirect", url=target.get("url") or response.url)
+            return
+
         self.seen_asins.add(asin)
 
         parsed = parse_pdp_page(response.text, asin=asin, country=country, category=category)

@@ -7,7 +7,7 @@ from itemadapter import ItemAdapter
 
 from amazon.services.contracts import ScrapedListingRecord, iso_utc_now
 from amazon.services.redis_service import RedisService
-from amazon.services.tools import canonicalize_url
+from amazon.services.tools import canonicalize_url, sanitize_currency_and_prices
 
 logger = logging.getLogger("AmazonPipelines")
 
@@ -112,6 +112,25 @@ class RedisIngestionPipeline:
 
             crawled_at = data.get("scraped_at_utc") or iso_utc_now()
             currency = data.get("currency") or "AED"
+            countries = self.crawler.settings.getdict("COUNTRIES") if self.crawler is not None else {}
+            expected_currency = (countries.get(c_code) or {}).get("currency")
+            sanitized = sanitize_currency_and_prices(
+                data.get("current_price"),
+                data.get("original_price"),
+                bool(data.get("in_stock", False)),
+                currency,
+                expected_currency,
+            )
+            if sanitized is None:
+                logger.warning(
+                    "Dropping %s (%s): currency mismatch got=%s expected=%s",
+                    sku,
+                    c_code,
+                    currency,
+                    expected_currency,
+                )
+                return item
+            curr_price, orig_price, in_stock = sanitized
 
             record = ScrapedListingRecord(
                 StoreId=store_id,
@@ -119,9 +138,9 @@ class RedisIngestionPipeline:
                 Url=data.get("url") or "",
                 RawTitle=data.get("title") or "",
                 RawBrand=data.get("brand"),
-                CurrentPrice=data.get("current_price"),
-                OriginalPrice=data.get("original_price"),
-                InStock=bool(data.get("in_stock", False)),
+                CurrentPrice=curr_price,
+                OriginalPrice=orig_price,
+                InStock=in_stock,
                 SellerName=data.get("seller_name"),
                 IsPrimeOrExpress=bool(data.get("express_delivery", False)),
                 RawAttributesJson=raw_attrs,

@@ -480,3 +480,37 @@ def build_full_listing_payload(
         "CrawledAt": utc_now,
         "Currency": currency.strip().upper() if currency else "AED",
     }
+
+
+def sanitize_currency_and_prices(
+    current_price: Any,
+    original_price: Any,
+    in_stock: bool,
+    actual_currency: Optional[str],
+    expected_currency: Optional[str],
+) -> Optional[tuple[Optional[float], Optional[float], bool]]:
+    """Return (current_price, original_price, in_stock) or None on currency mismatch."""
+    exp = str(expected_currency or "").strip().upper()
+    act = str(actual_currency or "").strip().upper()
+    if exp and act and act != exp:
+        return None
+
+    curr = parse_price(current_price) if current_price is not None else None
+    orig = parse_price(original_price) if original_price is not None else None
+    stock = bool(in_stock)
+
+    raw_non_positive = (
+        isinstance(current_price, (int, float))
+        and not isinstance(current_price, bool)
+        and current_price <= 0
+    )
+    if raw_non_positive or (curr is not None and curr <= 0):
+        curr = None
+        orig = None
+        stock = False
+    elif curr is None:
+        orig = None
+    elif orig is None or orig <= curr:
+        orig = None
+
+    return curr, orig, stock
